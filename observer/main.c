@@ -53,8 +53,15 @@ static void stats_sub(struct syscall_stats *dst,
 			  const struct syscall_stats *src)
 {
 	/* TODO 5: dst -= src, field by field (see stats_add()). */
-	(void)dst;
-	(void)src;
+    int b;
+
+    for (b = 0; b < SYSCALL_HIST_BUCKETS; b++)
+        dst->duration_hist[b] -= src->duration_hist[b];
+
+    dst->errors -= src->errors;
+    dst->unmatched_exits -= src->unmatched_exits;
+    dst->start_failures -= src->start_failures;
+
 }
 
 static int read_totals(const struct bpf_map *map, struct syscall_stats *percpu,
