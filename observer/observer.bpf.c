@@ -46,6 +46,22 @@ struct {
 	__uint(max_entries, 4096);
 } events SEC(".maps");
 
+/* BONUS: start time of a spell actually blocked (sleep/lock/I/O wait). */
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 16384);
+	__type(key, __u64);
+	__type(value, __u64);
+} blocked_start SEC(".maps");
+
+/* BONUS: start time of a spell runnable but waiting for a CPU. */
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 16384);
+	__type(key, __u64);
+	__type(value, __u64);
+} runnable_start SEC(".maps");
+
 static __always_inline bool is_target(__u64 pid_tgid)
 {
 	return (pid_tgid >> 32) == target_tgid;
@@ -68,6 +84,50 @@ static __always_inline struct syscall_stats *this_cpu_stats(void)
 	__u32 zero = 0;
 
 	return bpf_map_lookup_elem(&stats, &zero);
+}
+
+/* x86_64 syscall numbers for the read/write-family syscalls we classify
+ * as I/O below. Hardcoded because workloads only run on this ABI, and
+ * linux/unistd.h's __NR_* macros aren't available in the minimal eBPF
+ * build environment.
+ */
+#define NR_READ 0
+#define NR_WRITE 1
+#define NR_PREAD64 17
+#define NR_PWRITE64 18
+#define NR_READV 19
+#define NR_WRITEV 20
+#define NR_SENDTO 44
+#define NR_RECVFROM 45
+#define NR_SENDMSG 46
+#define NR_RECVMSG 47
+
+/* BONUS (README #10 I/O activity): classify a just-completed syscall by
+ * number and account its transferred bytes (ctx->ret on success).
+ */
+static __always_inline void account_io(struct syscall_stats *s, long id,
+				       long ret)
+{
+	bool is_read = id == NR_READ || id == NR_PREAD64 || id == NR_READV ||
+		       id == NR_RECVFROM || id == NR_RECVMSG;
+	bool is_write = id == NR_WRITE || id == NR_PWRITE64 ||
+			id == NR_WRITEV || id == NR_SENDTO || id == NR_SENDMSG;
+
+	if (!is_read && !is_write)
+		return;
+
+	if (ret < 0) {
+		s->io_errors++;
+		return;
+	}
+
+	if (is_read) {
+		s->read_bytes += ret;
+		s->read_ops++;
+	} else {
+		s->write_bytes += ret;
+		s->write_ops++;
+	}
 }
 
 static __always_inline __u32 duration_bucket(__u64 ns)
@@ -144,6 +204,7 @@ int on_sys_exit(struct trace_event_raw_sys_exit *ctx)
 	s->duration_hist[duration_bucket(ns)]++;
 	if (ctx->ret < 0)
 		s->errors++;
+	account_io(s, ctx->id, ctx->ret);
 	return 0;
 }
 
@@ -182,12 +243,30 @@ int on_sched_switch(struct trace_event_raw_sched_switch *ctx)
 						    &prev_pid_tgid);
 			}
 		}
+
+		/*
+		 * BONUS (README #5 runnable delay, #6 off-CPU split). Classify
+		 * the off-CPU spell we're entering: prev_state is TASK_RUNNING
+		 * (0) only when this thread was preempted while still
+		 * runnable (never blocked, so it's waiting for a CPU right
+		 * away); any other value means it actually went to sleep on
+		 * something (lock, I/O, timer). Masked to the low byte: some
+		 * kernels OR extra debug bits into the upper bits of this
+		 * field, and TASK_RUNNING is always 0 regardless.
+		 */
+		if ((ctx->prev_state & 0xff) == 0)
+			bpf_map_update_elem(&runnable_start, &prev_pid_tgid,
+					    &now, BPF_ANY);
+		else
+			bpf_map_update_elem(&blocked_start, &prev_pid_tgid,
+					    &now, BPF_ANY);
 	}
 
 	if ((__u32)ctx->next_pid == target_tgid) {
 		__u64 next_pid_tgid = target_pid_tgid();
 		__u64 *start =
 			bpf_map_lookup_elem(&offcpu_start, &next_pid_tgid);
+		__u64 *run_start;
 
 		if (start) {
 			__u64 dur = now - *start;
@@ -203,7 +282,73 @@ int on_sched_switch(struct trace_event_raw_sched_switch *ctx)
 		/* BONUS (README #1): mark the start of this on-CPU slice. */
 		bpf_map_update_elem(&oncpu_start, &next_pid_tgid, &now,
 				    BPF_ANY);
+
+		/* BONUS (README #5): close out the runnable-delay spell, if any. */
+		run_start =
+			bpf_map_lookup_elem(&runnable_start, &next_pid_tgid);
+		if (run_start) {
+			__u64 rdur = now - *run_start;
+
+			s = this_cpu_stats();
+			if (s) {
+				s->runnable_delay_ns += rdur;
+				s->runnable_delay_hist[duration_bucket(rdur)]++;
+			}
+			bpf_map_delete_elem(&runnable_start, &next_pid_tgid);
+		}
+		/*
+		 * Defensive cleanup: if a blocked spell never saw a matching
+		 * wakeup event (e.g. we attached mid-sleep), drop it instead
+		 * of leaking the map entry. That blocked spell is simply not
+		 * counted -- a known approximation, not a crash risk.
+		 */
+		bpf_map_delete_elem(&blocked_start, &next_pid_tgid);
 	}
+	return 0;
+}
+
+/* BONUS (README #5 runnable delay): a previously-blocked thread just became
+ * runnable again; it is now waiting for a CPU, not for whatever it was
+ * blocked on.
+ */
+static __always_inline void handle_wakeup(__u32 pid)
+{
+	__u64 pid_tgid;
+	__u64 *blocked;
+	__u64 now;
+	struct syscall_stats *s;
+
+	if (pid != target_tgid)
+		return;
+
+	pid_tgid = target_pid_tgid();
+	blocked = bpf_map_lookup_elem(&blocked_start, &pid_tgid);
+	if (!blocked)
+		return; /* wasn't blocked (e.g. spurious/self wakeup) */
+
+	now = bpf_ktime_get_ns();
+	s = this_cpu_stats();
+	if (s) {
+		__u64 dur = now - *blocked;
+
+		s->off_cpu_blocked_time_ns += dur;
+		s->off_cpu_blocked_hist[duration_bucket(dur)]++;
+	}
+	bpf_map_delete_elem(&blocked_start, &pid_tgid);
+	bpf_map_update_elem(&runnable_start, &pid_tgid, &now, BPF_ANY);
+}
+
+SEC("tracepoint/sched/sched_wakeup")
+int on_sched_wakeup(struct trace_event_raw_sched_wakeup_template *ctx)
+{
+	handle_wakeup(ctx->pid);
+	return 0;
+}
+
+SEC("tracepoint/sched/sched_wakeup_new")
+int on_sched_wakeup_new(struct trace_event_raw_sched_wakeup_template *ctx)
+{
+	handle_wakeup(ctx->pid);
 	return 0;
 }
 
@@ -264,6 +409,8 @@ int on_thread_exit(void *ctx)
 		/* BONUS: drop any pending on/off-CPU bookkeeping for this thread. */
 		bpf_map_delete_elem(&oncpu_start, &pid_tgid);
 		bpf_map_delete_elem(&offcpu_start, &pid_tgid);
+		bpf_map_delete_elem(&blocked_start, &pid_tgid);
+		bpf_map_delete_elem(&runnable_start, &pid_tgid);
 
 		/* BONUS (README #4 thread lifecycle). */
 		ev = bpf_ringbuf_reserve(&events, sizeof(*ev), 0);

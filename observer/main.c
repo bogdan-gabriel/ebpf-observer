@@ -55,6 +55,19 @@ static void stats_add(struct syscall_stats *dst,
 
 	dst->cpu_time_ns += src->cpu_time_ns;
 	dst->cpu_migrations += src->cpu_migrations;
+
+	for (b = 0; b < SYSCALL_HIST_BUCKETS; b++)
+		dst->off_cpu_blocked_hist[b] += src->off_cpu_blocked_hist[b];
+	dst->off_cpu_blocked_time_ns += src->off_cpu_blocked_time_ns;
+	for (b = 0; b < SYSCALL_HIST_BUCKETS; b++)
+		dst->runnable_delay_hist[b] += src->runnable_delay_hist[b];
+	dst->runnable_delay_ns += src->runnable_delay_ns;
+
+	dst->read_bytes += src->read_bytes;
+	dst->write_bytes += src->write_bytes;
+	dst->read_ops += src->read_ops;
+	dst->write_ops += src->write_ops;
+	dst->io_errors += src->io_errors;
 }
 
 static void stats_sub(struct syscall_stats *dst,
@@ -77,6 +90,19 @@ static void stats_sub(struct syscall_stats *dst,
 
 	dst->cpu_time_ns -= src->cpu_time_ns;
 	dst->cpu_migrations -= src->cpu_migrations;
+
+	for (b = 0; b < SYSCALL_HIST_BUCKETS; b++)
+		dst->off_cpu_blocked_hist[b] -= src->off_cpu_blocked_hist[b];
+	dst->off_cpu_blocked_time_ns -= src->off_cpu_blocked_time_ns;
+	for (b = 0; b < SYSCALL_HIST_BUCKETS; b++)
+		dst->runnable_delay_hist[b] -= src->runnable_delay_hist[b];
+	dst->runnable_delay_ns -= src->runnable_delay_ns;
+
+	dst->read_bytes -= src->read_bytes;
+	dst->write_bytes -= src->write_bytes;
+	dst->read_ops -= src->read_ops;
+	dst->write_ops -= src->write_ops;
+	dst->io_errors -= src->io_errors;
 }
 
 static int read_totals(const struct bpf_map *map, struct syscall_stats *percpu,
@@ -141,6 +167,25 @@ static void print_sample(pid_t pid, const struct syscall_stats *s,
 	printf(",\"cpu_percent\":%.2f", cpu_percent);
 	printf(",\"cpu_migrations\":%llu",
 	       (unsigned long long)s->cpu_migrations);
+	printf(",\"off_cpu_blocked_time_ms\":%llu",
+	       (unsigned long long)(s->off_cpu_blocked_time_ns / 1000000ULL));
+	printf(",\"off_cpu_blocked_histogram_us\":[");
+	for (b = 0; b < SYSCALL_HIST_BUCKETS; b++)
+		printf("%s%llu", b ? "," : "",
+		       (unsigned long long)s->off_cpu_blocked_hist[b]);
+	printf("]");
+	printf(",\"runnable_delay_ms\":%llu",
+	       (unsigned long long)(s->runnable_delay_ns / 1000000ULL));
+	printf(",\"runnable_delay_histogram_us\":[");
+	for (b = 0; b < SYSCALL_HIST_BUCKETS; b++)
+		printf("%s%llu", b ? "," : "",
+		       (unsigned long long)s->runnable_delay_hist[b]);
+	printf("]");
+	printf(",\"read_bytes\":%llu", (unsigned long long)s->read_bytes);
+	printf(",\"write_bytes\":%llu", (unsigned long long)s->write_bytes);
+	printf(",\"read_operations\":%llu", (unsigned long long)s->read_ops);
+	printf(",\"write_operations\":%llu", (unsigned long long)s->write_ops);
+	printf(",\"io_errors\":%llu", (unsigned long long)s->io_errors);
 	printf("}\n");
 	fflush(stdout);
 }

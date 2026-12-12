@@ -24,6 +24,18 @@ struct syscall_stats {
 	__u64 cpu_time_ns;
 	/* BONUS (README #7): thread migrations between CPUs. */
 	__u64 cpu_migrations;
+	/* BONUS: off-CPU time spent actually blocked (sleep/lock/I/O), ns. */
+	__u64 off_cpu_blocked_time_ns;
+	__u64 off_cpu_blocked_hist[SYSCALL_HIST_BUCKETS];
+	/* BONUS: off-CPU time spent runnable but waiting for a CPU, ns. */
+	__u64 runnable_delay_ns;
+	__u64 runnable_delay_hist[SYSCALL_HIST_BUCKETS];
+	/* BONUS: bytes/ops moved by read/write-family syscalls. */
+	__u64 read_bytes;
+	__u64 write_bytes;
+	__u64 read_ops;
+	__u64 write_ops;
+	__u64 io_errors;
 };
 
 /* BONUS (README #4): thread lifecycle events, streamed via a ring buffer. */
