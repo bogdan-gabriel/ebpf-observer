@@ -5,6 +5,9 @@
 #define NSEC_PER_USEC 1000ULL
 #define NSEC_PER_MSEC 1000000ULL
 
+/* BONUS: syscalls slower than this trigger a latency alert event. */
+#define SLOW_SYSCALL_THRESHOLD_NS (10 * NSEC_PER_MSEC)
+
 char LICENSE[] SEC("license") = "Dual BSD/GPL";
 
 const volatile __u32 target_tgid;
@@ -61,6 +64,19 @@ struct {
 	__type(key, __u64);
 	__type(value, __u64);
 } runnable_start SEC(".maps");
+
+/*
+ * BONUS (README #9 per-syscall breakdown + top-N slowest). PERCPU_HASH keyed
+ * by syscall number; userspace reads and then deletes every key each
+ * interval (see main.c), so these counters are naturally per-interval, not
+ * cumulative like the main `stats` map.
+ */
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_HASH);
+	__uint(max_entries, 512);
+	__type(key, __u32);
+	__type(value, struct syscall_breakdown_stat);
+} syscall_breakdown SEC(".maps");
 
 static __always_inline bool is_target(__u64 pid_tgid)
 {
@@ -205,6 +221,45 @@ int on_sys_exit(struct trace_event_raw_sys_exit *ctx)
 	if (ctx->ret < 0)
 		s->errors++;
 	account_io(s, ctx->id, ctx->ret);
+
+	/* BONUS (README #9): per-syscall-number breakdown for this interval. */
+	{
+		__u32 nr = (__u32)ctx->id;
+		struct syscall_breakdown_stat *bd =
+			bpf_map_lookup_elem(&syscall_breakdown, &nr);
+
+		if (bd) {
+			bd->count++;
+			bd->total_ns += ns;
+			if (ns > bd->max_ns)
+				bd->max_ns = ns;
+			if (ctx->ret < 0)
+				bd->errors++;
+		} else {
+			struct syscall_breakdown_stat init = {
+				.count = 1,
+				.total_ns = ns,
+				.max_ns = ns,
+				.errors = ctx->ret < 0 ? 1 : 0,
+			};
+			bpf_map_update_elem(&syscall_breakdown, &nr, &init,
+					    BPF_NOEXIST);
+		}
+	}
+
+	/* BONUS (README latency alerts): flag individually slow syscalls. */
+	if (ns >= SLOW_SYSCALL_THRESHOLD_NS) {
+		struct observer_event *ev =
+			bpf_ringbuf_reserve(&events, sizeof(*ev), 0);
+
+		if (ev) {
+			ev->kind = EVENT_SLOW_SYSCALL;
+			ev->tid = (__u32)pid_tgid;
+			ev->syscall_nr = (__u32)ctx->id;
+			ev->duration_ns = ns;
+			bpf_ringbuf_submit(ev, 0);
+		}
+	}
 	return 0;
 }
 
@@ -381,7 +436,7 @@ int on_thread_start(struct trace_event_raw_sched_process_fork *ctx)
 	 * thread's context, so bpf_get_current_pid_tgid() tells us whether
 	 * the new child belongs to our target process.
 	 */
-	struct thread_event *ev;
+	struct observer_event *ev;
 
 	if (!is_target(bpf_get_current_pid_tgid()))
 		return 0;
@@ -390,7 +445,7 @@ int on_thread_start(struct trace_event_raw_sched_process_fork *ctx)
 	if (!ev)
 		return 0;
 	ev->tid = ctx->child_pid;
-	ev->kind = THREAD_EVENT_START;
+	ev->kind = EVENT_THREAD_START;
 	bpf_ringbuf_submit(ev, 0);
 	return 0;
 }
@@ -400,7 +455,7 @@ int on_thread_exit(void *ctx)
 {
 	/* TODO 4: Remove the exiting target thread's entry from syscall_start. */
 	__u64 pid_tgid = bpf_get_current_pid_tgid();
-	struct thread_event *ev;
+	struct observer_event *ev;
 
 	(void)ctx;
 	if (is_target(pid_tgid)) {
@@ -416,7 +471,7 @@ int on_thread_exit(void *ctx)
 		ev = bpf_ringbuf_reserve(&events, sizeof(*ev), 0);
 		if (ev) {
 			ev->tid = (__u32)pid_tgid;
-			ev->kind = THREAD_EVENT_EXIT;
+			ev->kind = EVENT_THREAD_EXIT;
 			bpf_ringbuf_submit(ev, 0);
 		}
 	}

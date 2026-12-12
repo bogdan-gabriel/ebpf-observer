@@ -38,15 +38,31 @@ struct syscall_stats {
 	__u64 io_errors;
 };
 
-/* BONUS (README #4): thread lifecycle events, streamed via a ring buffer. */
-enum thread_event_kind {
-	THREAD_EVENT_START = 0,
-	THREAD_EVENT_EXIT = 1,
+/* BONUS: per-interval stats for one syscall number (read, write, futex, ...).
+ * Reset to zero every sampling interval (see main.c), so every field here
+ * is already a per-interval value, not a cumulative counter.
+ */
+struct syscall_breakdown_stat {
+	__u64 count;
+	__u64 total_ns;
+	__u64 max_ns;
+	__u64 errors;
 };
 
-struct thread_event {
+/* BONUS: events streamed via a ring buffer instead of polled counters --
+ * thread lifecycle (README #4) and slow-syscall latency alerts.
+ */
+enum event_kind {
+	EVENT_THREAD_START = 0,
+	EVENT_THREAD_EXIT = 1,
+	EVENT_SLOW_SYSCALL = 2,
+};
+
+struct observer_event {
+	__u32 kind; /* enum event_kind */
 	__u32 tid;
-	__u32 kind; /* enum thread_event_kind */
+	__u32 syscall_nr;  /* EVENT_SLOW_SYSCALL only */
+	__u64 duration_ns; /* EVENT_SLOW_SYSCALL only */
 };
 
 #endif /* OBSERVER_H */
