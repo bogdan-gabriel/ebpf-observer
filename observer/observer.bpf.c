@@ -96,6 +96,7 @@ int on_sys_enter(void *ctx)
 	__u64 ts;
 	struct syscall_stats *s;
 
+	(void)ctx;
 	if (!is_target(pid_tgid))
 		return 0;
 
@@ -170,20 +171,23 @@ int on_sched_switch(struct trace_event_raw_sched_switch *ctx)
 		if (s) {
 			s->context_switches++;
 			bpf_map_update_elem(&offcpu_start, &prev_pid_tgid, &now,
-						BPF_ANY);
+					    BPF_ANY);
 
 			/* BONUS (README #1): close out the on-CPU slice that just ended. */
-			on_start = bpf_map_lookup_elem(&oncpu_start, &prev_pid_tgid);
+			on_start = bpf_map_lookup_elem(&oncpu_start,
+						       &prev_pid_tgid);
 			if (on_start) {
 				s->cpu_time_ns += now - *on_start;
-				bpf_map_delete_elem(&oncpu_start, &prev_pid_tgid);
+				bpf_map_delete_elem(&oncpu_start,
+						    &prev_pid_tgid);
 			}
 		}
 	}
 
 	if ((__u32)ctx->next_pid == target_tgid) {
 		__u64 next_pid_tgid = target_pid_tgid();
-		__u64 *start = bpf_map_lookup_elem(&offcpu_start, &next_pid_tgid);
+		__u64 *start =
+			bpf_map_lookup_elem(&offcpu_start, &next_pid_tgid);
 
 		if (start) {
 			__u64 dur = now - *start;
@@ -197,7 +201,8 @@ int on_sched_switch(struct trace_event_raw_sched_switch *ctx)
 		}
 
 		/* BONUS (README #1): mark the start of this on-CPU slice. */
-		bpf_map_update_elem(&oncpu_start, &next_pid_tgid, &now, BPF_ANY);
+		bpf_map_update_elem(&oncpu_start, &next_pid_tgid, &now,
+				    BPF_ANY);
 	}
 	return 0;
 }
@@ -252,6 +257,7 @@ int on_thread_exit(void *ctx)
 	__u64 pid_tgid = bpf_get_current_pid_tgid();
 	struct thread_event *ev;
 
+	(void)ctx;
 	if (is_target(pid_tgid)) {
 		bpf_map_delete_elem(&syscall_start, &pid_tgid);
 

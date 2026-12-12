@@ -37,7 +37,7 @@ static int parse_pid(const char *str, pid_t *pid)
 }
 
 static void stats_add(struct syscall_stats *dst,
-			  const struct syscall_stats *src)
+		      const struct syscall_stats *src)
 {
 	int b;
 
@@ -58,17 +58,17 @@ static void stats_add(struct syscall_stats *dst,
 }
 
 static void stats_sub(struct syscall_stats *dst,
-			  const struct syscall_stats *src)
+		      const struct syscall_stats *src)
 {
 	/* TODO 5: dst -= src, field by field (see stats_add()). */
 	int b;
 
-    for (b = 0; b < SYSCALL_HIST_BUCKETS; b++)
-        dst->duration_hist[b] -= src->duration_hist[b];
+	for (b = 0; b < SYSCALL_HIST_BUCKETS; b++)
+		dst->duration_hist[b] -= src->duration_hist[b];
 
-    dst->errors -= src->errors;
-    dst->unmatched_exits -= src->unmatched_exits;
-    dst->start_failures -= src->start_failures;
+	dst->errors -= src->errors;
+	dst->unmatched_exits -= src->unmatched_exits;
+	dst->start_failures -= src->start_failures;
 
 	for (b = 0; b < SYSCALL_HIST_BUCKETS; b++)
 		dst->off_cpu_hist[b] -= src->off_cpu_hist[b];
@@ -80,7 +80,7 @@ static void stats_sub(struct syscall_stats *dst,
 }
 
 static int read_totals(const struct bpf_map *map, struct syscall_stats *percpu,
-			   int ncpus, struct syscall_stats *total)
+		       int ncpus, struct syscall_stats *total)
 {
 	__u32 zero = 0;
 	int cpu;
@@ -91,7 +91,7 @@ static int read_totals(const struct bpf_map *map, struct syscall_stats *percpu,
 	 * per CPU) with bpf_map__lookup_elem() and sum all entries into total.
 	 */
 	err = bpf_map__lookup_elem(map, &zero, sizeof(zero), percpu,
-				    ncpus * sizeof(*percpu), 0);
+				   ncpus * sizeof(*percpu), 0);
 	if (err)
 		return err;
 
@@ -102,7 +102,7 @@ static int read_totals(const struct bpf_map *map, struct syscall_stats *percpu,
 }
 
 static void print_sample(pid_t pid, const struct syscall_stats *s,
-			  double wall_ms)
+			 double wall_ms)
 {
 	unsigned long long calls = 0;
 	unsigned long long cpu_ms;
@@ -120,27 +120,27 @@ static void print_sample(pid_t pid, const struct syscall_stats *s,
 	printf(",\"syscall_count\":%llu", calls);
 	printf(",\"syscall_errors\":%llu", (unsigned long long)s->errors);
 	printf(",\"unmatched_exits\":%llu",
-		   (unsigned long long)s->unmatched_exits);
+	       (unsigned long long)s->unmatched_exits);
 	printf(",\"start_failures\":%llu",
-		   (unsigned long long)s->start_failures);
+	       (unsigned long long)s->start_failures);
 	printf(",\"syscall_duration_histogram\":[");
 	for (b = 0; b < SYSCALL_HIST_BUCKETS; b++)
 		printf("%s%llu", b ? "," : "",
-			   (unsigned long long)s->duration_hist[b]);
+		       (unsigned long long)s->duration_hist[b]);
 	printf("]");
 	printf(",\"context_switches\":%llu",
-		   (unsigned long long)s->context_switches);
+	       (unsigned long long)s->context_switches);
 	printf(",\"off_cpu_time_ms\":%llu",
-		   (unsigned long long)(s->off_cpu_time_ns / 1000000ULL));
+	       (unsigned long long)(s->off_cpu_time_ns / 1000000ULL));
 	printf(",\"off_cpu_histogram_us\":[");
 	for (b = 0; b < SYSCALL_HIST_BUCKETS; b++)
 		printf("%s%llu", b ? "," : "",
-			   (unsigned long long)s->off_cpu_hist[b]);
+		       (unsigned long long)s->off_cpu_hist[b]);
 	printf("]");
 	printf(",\"cpu_time_ms\":%llu", cpu_ms);
 	printf(",\"cpu_percent\":%.2f", cpu_percent);
 	printf(",\"cpu_migrations\":%llu",
-		   (unsigned long long)s->cpu_migrations);
+	       (unsigned long long)s->cpu_migrations);
 	printf("}\n");
 	fflush(stdout);
 }
@@ -157,18 +157,18 @@ static int handle_event(void *ctx, void *data, size_t len)
 		return 0;
 
 	printf("{\"timestamp\":%lld,\"event\":\"%s\",\"pid\":%u}\n",
-		   (long long)time(NULL),
-		   ev->kind == THREAD_EVENT_START ? "thread_start" : "thread_exit",
-		   ev->tid);
+	       (long long)time(NULL),
+	       ev->kind == THREAD_EVENT_START ? "thread_start" : "thread_exit",
+	       ev->tid);
 	fflush(stdout);
 	return 0;
 }
 
 static double timespec_diff_ms(const struct timespec *a,
-				const struct timespec *b)
+			       const struct timespec *b)
 {
 	return (a->tv_sec - b->tv_sec) * 1000.0 +
-		   (a->tv_nsec - b->tv_nsec) / 1000000.0;
+	       (a->tv_nsec - b->tv_nsec) / 1000000.0;
 }
 
 int main(int argc, char **argv)
@@ -218,7 +218,7 @@ int main(int argc, char **argv)
 	}
 
 	rb = ring_buffer__new(bpf_map__fd(skel->maps.events), handle_event,
-				  NULL, NULL);
+			      NULL, NULL);
 	if (!rb) {
 		fprintf(stderr, "Failed to create ring buffer\n");
 		goto out;
