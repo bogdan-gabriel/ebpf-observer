@@ -20,6 +20,21 @@ struct syscall_stats {
 	__u64 off_cpu_time_ns;
 	/* BONUS (README #6): off-CPU spells, bucketed like duration_hist. */
 	__u64 off_cpu_hist[SYSCALL_HIST_BUCKETS];
+	/* BONUS (README #1): cumulative on-CPU time, ns. */
+	__u64 cpu_time_ns;
+	/* BONUS (README #7): thread migrations between CPUs. */
+	__u64 cpu_migrations;
+};
+
+/* BONUS (README #4): thread lifecycle events, streamed via a ring buffer. */
+enum thread_event_kind {
+	THREAD_EVENT_START = 0,
+	THREAD_EVENT_EXIT = 1,
+};
+
+struct thread_event {
+	__u32 tid;
+	__u32 kind; /* enum thread_event_kind */
 };
 
 #endif /* OBSERVER_H */

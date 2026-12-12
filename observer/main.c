@@ -52,6 +52,9 @@ static void stats_add(struct syscall_stats *dst,
 		dst->off_cpu_hist[b] += src->off_cpu_hist[b];
 	dst->context_switches += src->context_switches;
 	dst->off_cpu_time_ns += src->off_cpu_time_ns;
+
+	dst->cpu_time_ns += src->cpu_time_ns;
+	dst->cpu_migrations += src->cpu_migrations;
 }
 
 static void stats_sub(struct syscall_stats *dst,
@@ -71,6 +74,9 @@ static void stats_sub(struct syscall_stats *dst,
 		dst->off_cpu_hist[b] -= src->off_cpu_hist[b];
 	dst->context_switches -= src->context_switches;
 	dst->off_cpu_time_ns -= src->off_cpu_time_ns;
+
+	dst->cpu_time_ns -= src->cpu_time_ns;
+	dst->cpu_migrations -= src->cpu_migrations;
 }
 
 static int read_totals(const struct bpf_map *map, struct syscall_stats *percpu,
@@ -95,10 +101,17 @@ static int read_totals(const struct bpf_map *map, struct syscall_stats *percpu,
 	return 0;
 }
 
-static void print_sample(pid_t pid, const struct syscall_stats *s)
+static void print_sample(pid_t pid, const struct syscall_stats *s,
+			  double wall_ms)
 {
 	unsigned long long calls = 0;
+	unsigned long long cpu_ms;
+	double cpu_percent;
 	int b;
+
+	cpu_ms = s->cpu_time_ns / 1000000ULL;
+	/* README #1: delta_cpu_time / delta_wall_time * 100. */
+	cpu_percent = wall_ms > 0 ? (double)cpu_ms * 100.0 / wall_ms : 0.0;
 
 	for (b = 0; b < SYSCALL_HIST_BUCKETS; b++)
 		calls += s->duration_hist[b];
@@ -123,8 +136,39 @@ static void print_sample(pid_t pid, const struct syscall_stats *s)
 	for (b = 0; b < SYSCALL_HIST_BUCKETS; b++)
 		printf("%s%llu", b ? "," : "",
 			   (unsigned long long)s->off_cpu_hist[b]);
-	printf("]}\n");
+	printf("]");
+	printf(",\"cpu_time_ms\":%llu", cpu_ms);
+	printf(",\"cpu_percent\":%.2f", cpu_percent);
+	printf(",\"cpu_migrations\":%llu",
+		   (unsigned long long)s->cpu_migrations);
+	printf("}\n");
 	fflush(stdout);
+}
+
+/* BONUS (README #4 thread lifecycle): print thread_start/thread_exit as
+ * they arrive, interleaved with the periodic samples below.
+ */
+static int handle_event(void *ctx, void *data, size_t len)
+{
+	const struct thread_event *ev = data;
+
+	(void)ctx;
+	if (len < sizeof(*ev))
+		return 0;
+
+	printf("{\"timestamp\":%lld,\"event\":\"%s\",\"pid\":%u}\n",
+		   (long long)time(NULL),
+		   ev->kind == THREAD_EVENT_START ? "thread_start" : "thread_exit",
+		   ev->tid);
+	fflush(stdout);
+	return 0;
+}
+
+static double timespec_diff_ms(const struct timespec *a,
+				const struct timespec *b)
+{
+	return (a->tv_sec - b->tv_sec) * 1000.0 +
+		   (a->tv_nsec - b->tv_nsec) / 1000000.0;
 }
 
 int main(int argc, char **argv)
@@ -132,6 +176,8 @@ int main(int argc, char **argv)
 	struct syscall_stats prev = {0}, cur, delta;
 	struct syscall_stats *percpu = NULL;
 	struct observer_bpf *skel = NULL;
+	struct ring_buffer *rb = NULL;
+	struct timespec prev_ts, cur_ts;
 	int ret = 1;
 	int ncpus;
 	pid_t pid;
@@ -171,12 +217,27 @@ int main(int argc, char **argv)
 		goto out;
 	}
 
+	rb = ring_buffer__new(bpf_map__fd(skel->maps.events), handle_event,
+				  NULL, NULL);
+	if (!rb) {
+		fprintf(stderr, "Failed to create ring buffer\n");
+		goto out;
+	}
+
 	signal(SIGINT, on_signal);
 	signal(SIGTERM, on_signal);
 	fprintf(stderr, "Watching PID %d; Ctrl-C to stop.\n", pid);
 
+	clock_gettime(CLOCK_MONOTONIC, &prev_ts);
+
 	while (!stopping) {
-		sleep(SAMPLE_INTERVAL_SEC);
+		int waited_ms = 0;
+
+		/* Poll for thread lifecycle events while waiting out the interval. */
+		while (waited_ms < SAMPLE_INTERVAL_SEC * 1000 && !stopping) {
+			ring_buffer__poll(rb, 100 /* ms */);
+			waited_ms += 100;
+		}
 		if (stopping)
 			break; /* don't emit a partial interval */
 
@@ -186,14 +247,17 @@ int main(int argc, char **argv)
 				strerror(-err));
 			goto out;
 		}
+		clock_gettime(CLOCK_MONOTONIC, &cur_ts);
 		delta = cur;
 		stats_sub(&delta, &prev);
 		prev = cur;
-		print_sample(pid, &delta);
+		print_sample(pid, &delta, timespec_diff_ms(&cur_ts, &prev_ts));
+		prev_ts = cur_ts;
 	}
 	ret = 0;
 
 out:
+	ring_buffer__free(rb);
 	observer_bpf__destroy(skel);
 	free(percpu);
 	return ret;

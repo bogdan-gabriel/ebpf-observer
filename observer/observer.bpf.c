@@ -32,6 +32,20 @@ struct {
 	__type(value, __u64);
 } offcpu_start SEC(".maps");
 
+/* BONUS: on-CPU start time per thread, keyed by pid_tgid. */
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 16384);
+	__type(key, __u64);
+	__type(value, __u64);
+} oncpu_start SEC(".maps");
+
+/* BONUS: thread_start/thread_exit events, streamed to userspace. */
+struct {
+	__uint(type, BPF_MAP_TYPE_RINGBUF);
+	__uint(max_entries, 4096);
+} events SEC(".maps");
+
 static __always_inline bool is_target(__u64 pid_tgid)
 {
 	return (pid_tgid >> 32) == target_tgid;
@@ -150,11 +164,20 @@ int on_sched_switch(struct trace_event_raw_sched_switch *ctx)
 	struct syscall_stats *s;
 
 	if (is_target(prev_pid_tgid)) {
+		__u64 *on_start;
+
 		s = this_cpu_stats();
 		if (s) {
 			s->context_switches++;
 			bpf_map_update_elem(&offcpu_start, &prev_pid_tgid, &now,
 						BPF_ANY);
+
+			/* BONUS (README #1): close out the on-CPU slice that just ended. */
+			on_start = bpf_map_lookup_elem(&oncpu_start, &prev_pid_tgid);
+			if (on_start) {
+				s->cpu_time_ns += now - *on_start;
+				bpf_map_delete_elem(&oncpu_start, &prev_pid_tgid);
+			}
 		}
 	}
 
@@ -172,7 +195,53 @@ int on_sched_switch(struct trace_event_raw_sched_switch *ctx)
 			}
 			bpf_map_delete_elem(&offcpu_start, &next_pid_tgid);
 		}
+
+		/* BONUS (README #1): mark the start of this on-CPU slice. */
+		bpf_map_update_elem(&oncpu_start, &next_pid_tgid, &now, BPF_ANY);
 	}
+	return 0;
+}
+
+SEC("tracepoint/sched/sched_migrate_task")
+int on_cpu_migrate(struct trace_event_raw_sched_migrate_task *ctx)
+{
+	/*
+	 * BONUS (README #7 CPU migrations). Runs wherever the load balancer
+	 * happens to execute, not necessarily on the migrated thread itself,
+	 * so we must filter on ctx->pid (the migrated thread's TID) rather
+	 * than bpf_get_current_pid_tgid(). Single-threaded assumption as in
+	 * on_sched_switch().
+	 */
+	struct syscall_stats *s;
+
+	if ((__u32)ctx->pid != target_tgid)
+		return 0;
+
+	s = this_cpu_stats();
+	if (s)
+		s->cpu_migrations++;
+	return 0;
+}
+
+SEC("tracepoint/sched/sched_process_fork")
+int on_thread_start(struct trace_event_raw_sched_process_fork *ctx)
+{
+	/*
+	 * BONUS (README #4 thread lifecycle). Fires in the forking ("parent")
+	 * thread's context, so bpf_get_current_pid_tgid() tells us whether
+	 * the new child belongs to our target process.
+	 */
+	struct thread_event *ev;
+
+	if (!is_target(bpf_get_current_pid_tgid()))
+		return 0;
+
+	ev = bpf_ringbuf_reserve(&events, sizeof(*ev), 0);
+	if (!ev)
+		return 0;
+	ev->tid = ctx->child_pid;
+	ev->kind = THREAD_EVENT_START;
+	bpf_ringbuf_submit(ev, 0);
 	return 0;
 }
 
@@ -181,8 +250,22 @@ int on_thread_exit(void *ctx)
 {
 	/* TODO 4: Remove the exiting target thread's entry from syscall_start. */
 	__u64 pid_tgid = bpf_get_current_pid_tgid();
+	struct thread_event *ev;
 
-	if (is_target(pid_tgid))
+	if (is_target(pid_tgid)) {
 		bpf_map_delete_elem(&syscall_start, &pid_tgid);
+
+		/* BONUS: drop any pending on/off-CPU bookkeeping for this thread. */
+		bpf_map_delete_elem(&oncpu_start, &pid_tgid);
+		bpf_map_delete_elem(&offcpu_start, &pid_tgid);
+
+		/* BONUS (README #4 thread lifecycle). */
+		ev = bpf_ringbuf_reserve(&events, sizeof(*ev), 0);
+		if (ev) {
+			ev->tid = (__u32)pid_tgid;
+			ev->kind = THREAD_EVENT_EXIT;
+			bpf_ringbuf_submit(ev, 0);
+		}
+	}
 	return 0;
 }
