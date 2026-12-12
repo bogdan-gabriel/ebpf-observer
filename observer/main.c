@@ -4,6 +4,7 @@
 #include <signal.h>
 #include <stdarg.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -113,6 +114,8 @@ static void stats_add(struct syscall_stats *dst,
 	dst->read_ops += src->read_ops;
 	dst->write_ops += src->write_ops;
 	dst->io_errors += src->io_errors;
+
+	dst->page_faults += src->page_faults;
 }
 
 static void stats_sub(struct syscall_stats *dst,
@@ -148,6 +151,8 @@ static void stats_sub(struct syscall_stats *dst,
 	dst->read_ops -= src->read_ops;
 	dst->write_ops -= src->write_ops;
 	dst->io_errors -= src->io_errors;
+
+	dst->page_faults -= src->page_faults;
 }
 
 static int read_totals(const struct bpf_map *map, struct syscall_stats *percpu,
@@ -172,8 +177,25 @@ static int read_totals(const struct bpf_map *map, struct syscall_stats *percpu,
 	return 0;
 }
 
+/* BONUS (README #2 RSS): read the single shared snapshot cell -- a plain
+ * ARRAY, so one lookup (no per-CPU summing) gives the latest value as-is.
+ */
+static unsigned long long read_rss_bytes(const struct bpf_map *map)
+{
+	__u32 zero = 0;
+	struct rss_pages r = {0};
+
+	if (bpf_map__lookup_elem(map, &zero, sizeof(zero), &r, sizeof(r), 0))
+		return 0;
+	/* Resident = file-backed + anonymous + shared memory; swapped-out
+	 * entries (RSS_SWAPENTS) aren't physically in RAM, so they're excluded.
+	 */
+	return r.bytes[RSS_FILEPAGES] + r.bytes[RSS_ANONPAGES] +
+	       r.bytes[RSS_SHMEMPAGES];
+}
+
 static void print_sample(pid_t pid, const struct syscall_stats *s,
-			 double wall_ms)
+			 double wall_ms, unsigned long long rss_bytes)
 {
 	unsigned long long calls = 0;
 	unsigned long long cpu_ms;
@@ -235,6 +257,9 @@ static void print_sample(pid_t pid, const struct syscall_stats *s,
 	fprintf(out, ",\"write_operations\":%llu",
 		(unsigned long long)s->write_ops);
 	fprintf(out, ",\"io_errors\":%llu", (unsigned long long)s->io_errors);
+	fprintf(out, ",\"page_faults\":%llu",
+		(unsigned long long)s->page_faults);
+	fprintf(out, ",\"rss_bytes\":%llu", rss_bytes);
 	fprintf(out, "}\n");
 	fflush(out);
 }
@@ -411,14 +436,45 @@ static void print_syscall_name(__u32 nr)
 		fprintf(out, "syscall_%u", nr);
 }
 
+/* BONUS (README #12): looks up a captured stack and prints its raw return
+ * addresses as a JSON array of hex strings. No symbolization (no function
+ * names) -- that needs the binary's own symbol table, which is a
+ * reasonable next step but out of scope here; documented as a known
+ * limitation. User-stack unwinding also only works for frames that were
+ * compiled with frame pointers, so a trace may come back short or empty
+ * for optimized code -- also documented, not a bug.
+ */
+#define MAX_STACK_DEPTH 127
+
+static void print_stack(int stack_traces_fd, long stack_id)
+{
+	__u64 ips[MAX_STACK_DEPTH];
+	int i;
+
+	fprintf(out, ",\"user_stack\":[");
+	if (stack_id < 0) {
+		fprintf(out, "]");
+		return;
+	}
+	if (bpf_map_lookup_elem(stack_traces_fd, &stack_id, ips)) {
+		fprintf(out, "]");
+		return;
+	}
+	for (i = 0; i < MAX_STACK_DEPTH && ips[i]; i++)
+		fprintf(out, "%s\"0x%llx\"", i ? "," : "",
+			(unsigned long long)ips[i]);
+	fprintf(out, "]");
+}
+
 /* BONUS (README #4 thread lifecycle, latency alerts): events streamed via
  * the ring buffer as they arrive, interleaved with the periodic samples.
+ * `ctx` is the stack_traces map fd, boxed as a pointer (see main()).
  */
 static int handle_event(void *ctx, void *data, size_t len)
 {
 	const struct observer_event *ev = data;
+	int stack_traces_fd = (int)(intptr_t)ctx;
 
-	(void)ctx;
 	if (len < sizeof(*ev))
 		return 0;
 
@@ -428,8 +484,10 @@ static int handle_event(void *ctx, void *data, size_t len)
 			"\"pid\":%u,\"syscall\":\"",
 			(long long)time(NULL), ev->tid);
 		print_syscall_name(ev->syscall_nr);
-		fprintf(out, "\",\"duration_ms\":%.2f}\n",
+		fprintf(out, "\",\"duration_ms\":%.2f",
 			(double)ev->duration_ns / 1000000.0);
+		print_stack(stack_traces_fd, ev->stack_id);
+		fprintf(out, "}\n");
 	} else {
 		fprintf(out,
 			"{\"timestamp\":%lld,\"event\":\"%s\",\"pid\":%u}\n",
@@ -657,8 +715,9 @@ int main(int argc, char **argv)
 	}
 	logmsg(LOG_VERBOSE, "BPF programs loaded and attached\n");
 
-	rb = ring_buffer__new(bpf_map__fd(skel->maps.events), handle_event,
-			      NULL, NULL);
+	rb = ring_buffer__new(
+		bpf_map__fd(skel->maps.events), handle_event,
+		(void *)(intptr_t)bpf_map__fd(skel->maps.stack_traces), NULL);
 	if (!rb) {
 		logmsg(LOG_NORMAL, "Failed to create ring buffer\n");
 		goto out_cleanup;
@@ -704,7 +763,8 @@ int main(int argc, char **argv)
 		delta = cur;
 		stats_sub(&delta, &prev);
 		prev = cur;
-		print_sample(pid, &delta, timespec_diff_ms(&cur_ts, &prev_ts));
+		print_sample(pid, &delta, timespec_diff_ms(&cur_ts, &prev_ts),
+			     read_rss_bytes(skel->maps.rss));
 		prev_ts = cur_ts;
 
 		err = collect_and_reset_breakdown(skel->maps.syscall_breakdown,

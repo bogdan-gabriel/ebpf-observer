@@ -8,6 +8,9 @@
 /* BONUS: syscalls slower than this trigger a latency alert event. */
 #define SLOW_SYSCALL_THRESHOLD_NS (10 * NSEC_PER_MSEC)
 
+/* BONUS (README #12): max frames captured per stack trace. */
+#define MAX_STACK_DEPTH 127
+
 char LICENSE[] SEC("license") = "Dual BSD/GPL";
 
 const volatile __u32 target_tgid;
@@ -77,6 +80,32 @@ struct {
 	__type(key, __u32);
 	__type(value, struct syscall_breakdown_stat);
 } syscall_breakdown SEC(".maps");
+
+/*
+ * BONUS (README #2 RSS). Deliberately a plain ARRAY, not PERCPU_ARRAY: the
+ * rss_stat tracepoint reports an *absolute* page count for one counter
+ * type, not a delta, each time it fires on whichever CPU the target
+ * happens to be running on. Summing per-CPU copies of an absolute value
+ * (what PERCPU_ARRAY + our usual read_totals() does for every other map)
+ * would double-count: the count written on CPU 3 an hour ago doesn't
+ * become stale and drop out just because the thread later migrated to
+ * CPU 5. A single shared cell always holds the one true latest value,
+ * matching the "snapshot" semantics README asks for.
+ */
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, struct rss_pages);
+} rss SEC(".maps");
+
+/* BONUS (README #12 user-space stack traces for slow syscalls). */
+struct {
+	__uint(type, BPF_MAP_TYPE_STACK_TRACE);
+	__uint(max_entries, 1024);
+	__uint(key_size, sizeof(__u32));
+	__uint(value_size, MAX_STACK_DEPTH * sizeof(__u64));
+} stack_traces SEC(".maps");
 
 static __always_inline bool is_target(__u64 pid_tgid)
 {
@@ -257,9 +286,75 @@ int on_sys_exit(struct trace_event_raw_sys_exit *ctx)
 			ev->tid = (__u32)pid_tgid;
 			ev->syscall_nr = (__u32)ctx->id;
 			ev->duration_ns = ns;
+			/* BONUS (README #12): capture the caller's user stack. */
+			ev->stack_id = bpf_get_stackid(ctx, &stack_traces,
+						       BPF_F_USER_STACK);
 			bpf_ringbuf_submit(ev, 0);
 		}
 	}
+	return 0;
+}
+
+SEC("tracepoint/kmem/rss_stat")
+int on_rss_stat(struct trace_event_raw_rss_stat *ctx)
+{
+	__u32 zero = 0;
+	struct rss_pages *r;
+	/*
+	 * Cache ctx->member in a local once: the verifier tracks bounds on
+	 * values loaded into registers, not on the memory address they came
+	 * from. Checking ctx->member and then indexing with a *fresh* read
+	 * of ctx->member (two separate loads of the same field) throws that
+	 * bound away and the verifier rejects the array access.
+	 */
+	int member = ctx->member;
+
+	if (!is_target(bpf_get_current_pid_tgid()))
+		return 0;
+	if (member < 0 || member >= RSS_MEMBER_COUNT)
+		return 0;
+
+	r = bpf_map_lookup_elem(&rss, &zero);
+	if (r)
+		/*
+		 * Despite the tracepoint field being named "curr", it is a
+		 * boolean ("is mm the current task's mm"), not a count. The
+		 * kernel's own TP_fast_assign computes "size" as the page
+		 * count already shifted into bytes -- that's the value we
+		 * actually want here.
+		 */
+		r->bytes[member] = ctx->size;
+	return 0;
+}
+
+/* BONUS (README #8 page faults). Shared by both tracepoints below: no
+ * minor/major split is available this early in fault handling (see the
+ * comment on syscall_stats.page_faults in observer.h).
+ */
+static __always_inline void count_page_fault(void)
+{
+	struct syscall_stats *s;
+
+	if (!is_target(bpf_get_current_pid_tgid()))
+		return;
+	s = this_cpu_stats();
+	if (s)
+		s->page_faults++;
+}
+
+SEC("tracepoint/exceptions/page_fault_user")
+int on_page_fault_user(void *ctx)
+{
+	(void)ctx;
+	count_page_fault();
+	return 0;
+}
+
+SEC("tracepoint/exceptions/page_fault_kernel")
+int on_page_fault_kernel(void *ctx)
+{
+	(void)ctx;
+	count_page_fault();
 	return 0;
 }
 

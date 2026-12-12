@@ -36,6 +36,34 @@ struct syscall_stats {
 	__u64 read_ops;
 	__u64 write_ops;
 	__u64 io_errors;
+	/* BONUS (README #8): user+kernel page faults for the interval. No
+	 * minor/major split: that classification happens deep inside the
+	 * fault handler, not in the exception info available at this
+	 * tracepoint (README explicitly allows skipping it "where
+	 * classification is available" -- here, it isn't).
+	 */
+	__u64 page_faults;
+};
+
+/*
+ * BONUS (README #2 RSS memory): byte counts per mm_struct counter type,
+ * read from the kernel's own batched rss_stat tracepoint instead of
+ * walking task_struct/mm_struct fields directly (those layouts vary more
+ * across kernel versions than this tracepoint's four counters have in
+ * years). This is a SNAPSHOT (latest known value per counter), not a
+ * cumulative total -- see the non-PERCPU map in observer.bpf.c and the
+ * comment there on why PERCPU_ARRAY would be wrong for this.
+ */
+enum rss_member {
+	RSS_FILEPAGES = 0,
+	RSS_ANONPAGES = 1,
+	RSS_SWAPENTS = 2,
+	RSS_SHMEMPAGES = 3,
+	RSS_MEMBER_COUNT = 4,
+};
+
+struct rss_pages {
+	__u64 bytes[RSS_MEMBER_COUNT]; /* already bytes, not page counts */
 };
 
 /* BONUS: per-interval stats for one syscall number (read, write, futex, ...).
@@ -63,6 +91,13 @@ struct observer_event {
 	__u32 tid;
 	__u32 syscall_nr;  /* EVENT_SLOW_SYSCALL only */
 	__u64 duration_ns; /* EVENT_SLOW_SYSCALL only */
+	/*
+	 * BONUS (README #12 user-space stack traces): key into the
+	 * stack_traces map, or a negative bpf_get_stackid() error (e.g. no
+	 * frame-pointer-based unwind info for that address) if capture
+	 * failed. EVENT_SLOW_SYSCALL only.
+	 */
+	long stack_id;
 };
 
 #endif /* OBSERVER_H */
