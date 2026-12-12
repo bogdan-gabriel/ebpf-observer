@@ -116,6 +116,10 @@ static void stats_add(struct syscall_stats *dst,
 	dst->io_errors += src->io_errors;
 
 	dst->page_faults += src->page_faults;
+
+	for (b = 0; b < SYSCALL_HIST_BUCKETS; b++)
+		dst->block_io_hist[b] += src->block_io_hist[b];
+	dst->block_io_requests += src->block_io_requests;
 }
 
 static void stats_sub(struct syscall_stats *dst,
@@ -153,6 +157,10 @@ static void stats_sub(struct syscall_stats *dst,
 	dst->io_errors -= src->io_errors;
 
 	dst->page_faults -= src->page_faults;
+
+	for (b = 0; b < SYSCALL_HIST_BUCKETS; b++)
+		dst->block_io_hist[b] -= src->block_io_hist[b];
+	dst->block_io_requests -= src->block_io_requests;
 }
 
 static int read_totals(const struct bpf_map *map, struct syscall_stats *percpu,
@@ -260,6 +268,13 @@ static void print_sample(pid_t pid, const struct syscall_stats *s,
 	fprintf(out, ",\"page_faults\":%llu",
 		(unsigned long long)s->page_faults);
 	fprintf(out, ",\"rss_bytes\":%llu", rss_bytes);
+	fprintf(out, ",\"block_io_requests\":%llu",
+		(unsigned long long)s->block_io_requests);
+	fprintf(out, ",\"block_io_latency_histogram_us\":[");
+	for (b = 0; b < SYSCALL_HIST_BUCKETS; b++)
+		fprintf(out, "%s%llu", b ? "," : "",
+			(unsigned long long)s->block_io_hist[b]);
+	fprintf(out, "]");
 	fprintf(out, "}\n");
 	fflush(out);
 }

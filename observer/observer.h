@@ -43,6 +43,26 @@ struct syscall_stats {
 	 * classification is available" -- here, it isn't).
 	 */
 	__u64 page_faults;
+	/*
+	 * BONUS (README #11 block I/O latency). System-wide/device-level, not
+	 * filtered to the target: completion of a block request often runs
+	 * in a different task (interrupt/softirq context) than the one that
+	 * issued it, so per-process attribution isn't reliably available --
+	 * README explicitly allows reporting at device level in that case.
+	 */
+	__u64 block_io_requests;
+	__u64 block_io_hist[SYSCALL_HIST_BUCKETS];
+};
+
+/* BONUS (README #11): correlates a block_rq_issue with its block_rq_complete.
+ * dev_t/sector_t are kept as __u64 (zero-extended) instead of their native
+ * (smaller, kernel-specific) widths so the key has no padding bytes --
+ * BPF_MAP_TYPE_HASH compares keys byte-for-byte, and uninitialized padding
+ * would make otherwise-identical keys fail to match.
+ */
+struct block_io_key {
+	__u64 dev;
+	__u64 sector;
 };
 
 /*

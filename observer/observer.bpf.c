@@ -107,6 +107,14 @@ struct {
 	__uint(value_size, MAX_STACK_DEPTH * sizeof(__u64));
 } stack_traces SEC(".maps");
 
+/* BONUS (README #11): issue timestamp per in-flight block request. */
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 4096);
+	__type(key, struct block_io_key);
+	__type(value, __u64);
+} block_io_start SEC(".maps");
+
 static __always_inline bool is_target(__u64 pid_tgid)
 {
 	return (pid_tgid >> 32) == target_tgid;
@@ -569,6 +577,53 @@ int on_thread_exit(void *ctx)
 			ev->kind = EVENT_THREAD_EXIT;
 			bpf_ringbuf_submit(ev, 0);
 		}
+	}
+	return 0;
+}
+
+SEC("tracepoint/block/block_rq_issue")
+int on_block_rq_issue(struct trace_event_raw_block_rq *ctx)
+{
+	struct block_io_key key = {
+		.dev = ctx->dev,
+		.sector = ctx->sector,
+	};
+	__u64 now = bpf_ktime_get_ns();
+
+	bpf_map_update_elem(&block_io_start, &key, &now, BPF_ANY);
+	return 0;
+}
+
+SEC("tracepoint/block/block_rq_complete")
+int on_block_rq_complete(struct trace_event_raw_block_rq_completion *ctx)
+{
+	struct block_io_key key = {
+		.dev = ctx->dev,
+		.sector = ctx->sector,
+	};
+	__u64 *start = bpf_map_lookup_elem(&block_io_start, &key);
+	struct syscall_stats *s;
+	__u64 ns;
+
+	if (!start)
+		return 0;
+
+	ns = bpf_ktime_get_ns() - *start;
+	bpf_map_delete_elem(&block_io_start, &key);
+
+	/*
+	 * Deliberately NOT filtered by is_target(): this tracepoint usually
+	 * fires in interrupt/softirq context, not the issuing process's own
+	 * context, so there is no meaningful pid_tgid to check here (see
+	 * the comment on syscall_stats.block_io_requests in observer.h).
+	 * this_cpu_stats() is still the right accumulator: it's a
+	 * system-wide PERCPU_ARRAY, same summing story as every other
+	 * counter, just not gated by which process is "current".
+	 */
+	s = this_cpu_stats();
+	if (s) {
+		s->block_io_requests++;
+		s->block_io_hist[duration_bucket(ns)]++;
 	}
 	return 0;
 }
