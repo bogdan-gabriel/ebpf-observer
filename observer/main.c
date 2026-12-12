@@ -1,6 +1,8 @@
 #include <errno.h>
+#include <getopt.h>
 #include <limits.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -14,7 +16,7 @@
 #include "observer.h"
 #include "observer.skel.h"
 
-#define SAMPLE_INTERVAL_SEC 1
+#define DEFAULT_INTERVAL_SEC 1
 
 static volatile sig_atomic_t stopping;
 
@@ -22,6 +24,47 @@ static void on_signal(int sign)
 {
 	(void)sign;
 	stopping = 1;
+}
+
+/* BONUS (README logging with levels): -q drops the startup/diagnostic
+ * banners, -v adds extra detail; JSON data output (via `out`, below) is
+ * unaffected by either flag -- it's the actual deliverable, not a log.
+ */
+enum log_level { LOG_QUIET = 0, LOG_NORMAL = 1, LOG_VERBOSE = 2 };
+static enum log_level verbosity = LOG_NORMAL;
+static FILE *logfp;
+
+static void logmsg(enum log_level level, const char *fmt, ...)
+{
+	va_list ap;
+
+	if (level > verbosity)
+		return;
+	va_start(ap, fmt);
+	vfprintf(logfp, fmt, ap);
+	va_end(ap);
+	fflush(logfp);
+}
+
+/* BONUS (README CLI options): where the JSON samples/events go. Defaults to
+ * stdout, same as before these options existed.
+ */
+static FILE *out;
+
+static void usage(const char *prog)
+{
+	fprintf(stderr,
+		"Usage: %s [-i interval_sec] [-o output_file] [-d "
+		"duration_sec]\n"
+		"          [-l log_file] [-v | -q] PID\n"
+		"  -i  sampling interval in seconds (default %d)\n"
+		"  -o  write JSON samples/events here instead of stdout\n"
+		"  -d  stop automatically after this many seconds (default: "
+		"run until Ctrl-C)\n"
+		"  -l  write diagnostic messages here instead of stderr\n"
+		"  -v  verbose diagnostics; -q  suppress non-fatal "
+		"diagnostics\n",
+		prog, DEFAULT_INTERVAL_SEC);
 }
 
 static int parse_pid(const char *str, pid_t *pid)
@@ -144,52 +187,56 @@ static void print_sample(pid_t pid, const struct syscall_stats *s,
 	for (b = 0; b < SYSCALL_HIST_BUCKETS; b++)
 		calls += s->duration_hist[b];
 
-	printf("{\"timestamp\":%lld,\"pid\":%d", (long long)time(NULL), pid);
-	printf(",\"syscall_count\":%llu", calls);
-	printf(",\"syscall_errors\":%llu", (unsigned long long)s->errors);
-	printf(",\"unmatched_exits\":%llu",
-	       (unsigned long long)s->unmatched_exits);
-	printf(",\"start_failures\":%llu",
-	       (unsigned long long)s->start_failures);
-	printf(",\"syscall_duration_histogram\":[");
+	fprintf(out, "{\"timestamp\":%lld,\"pid\":%d", (long long)time(NULL),
+		pid);
+	fprintf(out, ",\"syscall_count\":%llu", calls);
+	fprintf(out, ",\"syscall_errors\":%llu", (unsigned long long)s->errors);
+	fprintf(out, ",\"unmatched_exits\":%llu",
+		(unsigned long long)s->unmatched_exits);
+	fprintf(out, ",\"start_failures\":%llu",
+		(unsigned long long)s->start_failures);
+	fprintf(out, ",\"syscall_duration_histogram\":[");
 	for (b = 0; b < SYSCALL_HIST_BUCKETS; b++)
-		printf("%s%llu", b ? "," : "",
-		       (unsigned long long)s->duration_hist[b]);
-	printf("]");
-	printf(",\"context_switches\":%llu",
-	       (unsigned long long)s->context_switches);
-	printf(",\"off_cpu_time_ms\":%llu",
-	       (unsigned long long)(s->off_cpu_time_ns / 1000000ULL));
-	printf(",\"off_cpu_histogram_us\":[");
+		fprintf(out, "%s%llu", b ? "," : "",
+			(unsigned long long)s->duration_hist[b]);
+	fprintf(out, "]");
+	fprintf(out, ",\"context_switches\":%llu",
+		(unsigned long long)s->context_switches);
+	fprintf(out, ",\"off_cpu_time_ms\":%llu",
+		(unsigned long long)(s->off_cpu_time_ns / 1000000ULL));
+	fprintf(out, ",\"off_cpu_histogram_us\":[");
 	for (b = 0; b < SYSCALL_HIST_BUCKETS; b++)
-		printf("%s%llu", b ? "," : "",
-		       (unsigned long long)s->off_cpu_hist[b]);
-	printf("]");
-	printf(",\"cpu_time_ms\":%llu", cpu_ms);
-	printf(",\"cpu_percent\":%.2f", cpu_percent);
-	printf(",\"cpu_migrations\":%llu",
-	       (unsigned long long)s->cpu_migrations);
-	printf(",\"off_cpu_blocked_time_ms\":%llu",
-	       (unsigned long long)(s->off_cpu_blocked_time_ns / 1000000ULL));
-	printf(",\"off_cpu_blocked_histogram_us\":[");
+		fprintf(out, "%s%llu", b ? "," : "",
+			(unsigned long long)s->off_cpu_hist[b]);
+	fprintf(out, "]");
+	fprintf(out, ",\"cpu_time_ms\":%llu", cpu_ms);
+	fprintf(out, ",\"cpu_percent\":%.2f", cpu_percent);
+	fprintf(out, ",\"cpu_migrations\":%llu",
+		(unsigned long long)s->cpu_migrations);
+	fprintf(out, ",\"off_cpu_blocked_time_ms\":%llu",
+		(unsigned long long)(s->off_cpu_blocked_time_ns / 1000000ULL));
+	fprintf(out, ",\"off_cpu_blocked_histogram_us\":[");
 	for (b = 0; b < SYSCALL_HIST_BUCKETS; b++)
-		printf("%s%llu", b ? "," : "",
-		       (unsigned long long)s->off_cpu_blocked_hist[b]);
-	printf("]");
-	printf(",\"runnable_delay_ms\":%llu",
-	       (unsigned long long)(s->runnable_delay_ns / 1000000ULL));
-	printf(",\"runnable_delay_histogram_us\":[");
+		fprintf(out, "%s%llu", b ? "," : "",
+			(unsigned long long)s->off_cpu_blocked_hist[b]);
+	fprintf(out, "]");
+	fprintf(out, ",\"runnable_delay_ms\":%llu",
+		(unsigned long long)(s->runnable_delay_ns / 1000000ULL));
+	fprintf(out, ",\"runnable_delay_histogram_us\":[");
 	for (b = 0; b < SYSCALL_HIST_BUCKETS; b++)
-		printf("%s%llu", b ? "," : "",
-		       (unsigned long long)s->runnable_delay_hist[b]);
-	printf("]");
-	printf(",\"read_bytes\":%llu", (unsigned long long)s->read_bytes);
-	printf(",\"write_bytes\":%llu", (unsigned long long)s->write_bytes);
-	printf(",\"read_operations\":%llu", (unsigned long long)s->read_ops);
-	printf(",\"write_operations\":%llu", (unsigned long long)s->write_ops);
-	printf(",\"io_errors\":%llu", (unsigned long long)s->io_errors);
-	printf("}\n");
-	fflush(stdout);
+		fprintf(out, "%s%llu", b ? "," : "",
+			(unsigned long long)s->runnable_delay_hist[b]);
+	fprintf(out, "]");
+	fprintf(out, ",\"read_bytes\":%llu", (unsigned long long)s->read_bytes);
+	fprintf(out, ",\"write_bytes\":%llu",
+		(unsigned long long)s->write_bytes);
+	fprintf(out, ",\"read_operations\":%llu",
+		(unsigned long long)s->read_ops);
+	fprintf(out, ",\"write_operations\":%llu",
+		(unsigned long long)s->write_ops);
+	fprintf(out, ",\"io_errors\":%llu", (unsigned long long)s->io_errors);
+	fprintf(out, "}\n");
+	fflush(out);
 }
 
 /* BONUS: syscall numbers -> names, for the ones our workloads can plausibly
@@ -359,9 +406,9 @@ static void print_syscall_name(__u32 nr)
 	const char *name = syscall_name(nr);
 
 	if (name)
-		printf("%s", name);
+		fprintf(out, "%s", name);
 	else
-		printf("syscall_%u", nr);
+		fprintf(out, "syscall_%u", nr);
 }
 
 /* BONUS (README #4 thread lifecycle, latency alerts): events streamed via
@@ -376,20 +423,22 @@ static int handle_event(void *ctx, void *data, size_t len)
 		return 0;
 
 	if (ev->kind == EVENT_SLOW_SYSCALL) {
-		printf("{\"timestamp\":%lld,\"event\":\"slow_syscall_alert\","
-		       "\"pid\":%u,\"syscall\":\"",
-		       (long long)time(NULL), ev->tid);
+		fprintf(out,
+			"{\"timestamp\":%lld,\"event\":\"slow_syscall_alert\","
+			"\"pid\":%u,\"syscall\":\"",
+			(long long)time(NULL), ev->tid);
 		print_syscall_name(ev->syscall_nr);
-		printf("\",\"duration_ms\":%.2f}\n",
-		       (double)ev->duration_ns / 1000000.0);
+		fprintf(out, "\",\"duration_ms\":%.2f}\n",
+			(double)ev->duration_ns / 1000000.0);
 	} else {
-		printf("{\"timestamp\":%lld,\"event\":\"%s\",\"pid\":%u}\n",
-		       (long long)time(NULL),
-		       ev->kind == EVENT_THREAD_START ? "thread_start"
-						      : "thread_exit",
-		       ev->tid);
+		fprintf(out,
+			"{\"timestamp\":%lld,\"event\":\"%s\",\"pid\":%u}\n",
+			(long long)time(NULL),
+			ev->kind == EVENT_THREAD_START ? "thread_start"
+						       : "thread_exit",
+			ev->tid);
 	}
-	fflush(stdout);
+	fflush(out);
 	return 0;
 }
 
@@ -467,31 +516,34 @@ static void print_breakdown(pid_t pid, struct breakdown_entry *entries, int n)
 		sorted[j + 1] = key;
 	}
 
-	printf("{\"timestamp\":%lld,\"event\":\"syscall_breakdown\",\"pid\":%d",
-	       (long long)time(NULL), pid);
-	printf(",\"breakdown\":{");
+	fprintf(out,
+		"{\"timestamp\":%lld,\"event\":\"syscall_breakdown\",\"pid\":%"
+		"d",
+		(long long)time(NULL), pid);
+	fprintf(out, ",\"breakdown\":{");
 	for (i = 0; i < n; i++) {
-		printf("%s\"", i ? "," : "");
+		fprintf(out, "%s\"", i ? "," : "");
 		print_syscall_name(entries[i].nr);
-		printf("\":{\"count\":%llu,\"total_ns\":%llu,\"max_ns\":%llu,"
-		       "\"errors\":%llu}",
-		       (unsigned long long)entries[i].stat.count,
-		       (unsigned long long)entries[i].stat.total_ns,
-		       (unsigned long long)entries[i].stat.max_ns,
-		       (unsigned long long)entries[i].stat.errors);
+		fprintf(out,
+			"\":{\"count\":%llu,\"total_ns\":%llu,\"max_ns\":%llu,"
+			"\"errors\":%llu}",
+			(unsigned long long)entries[i].stat.count,
+			(unsigned long long)entries[i].stat.total_ns,
+			(unsigned long long)entries[i].stat.max_ns,
+			(unsigned long long)entries[i].stat.errors);
 	}
-	printf("}");
+	fprintf(out, "}");
 
 	top_n = n < 5 ? n : 5;
-	printf(",\"top_slowest\":[");
+	fprintf(out, ",\"top_slowest\":[");
 	for (i = 0; i < top_n; i++) {
-		printf("%s{\"syscall\":\"", i ? "," : "");
+		fprintf(out, "%s{\"syscall\":\"", i ? "," : "");
 		print_syscall_name(sorted[i].nr);
-		printf("\",\"max_ns\":%llu}",
-		       (unsigned long long)sorted[i].stat.max_ns);
+		fprintf(out, "\",\"max_ns\":%llu}",
+			(unsigned long long)sorted[i].stat.max_ns);
 	}
-	printf("]}\n");
-	fflush(stdout);
+	fprintf(out, "]}\n");
+	fflush(out);
 }
 
 static double timespec_diff_ms(const struct timespec *a,
@@ -509,23 +561,75 @@ int main(int argc, char **argv)
 	struct breakdown_entry *breakdown_entries = NULL;
 	struct observer_bpf *skel = NULL;
 	struct ring_buffer *rb = NULL;
-	struct timespec prev_ts, cur_ts;
+	struct timespec prev_ts, cur_ts, start_ts;
+	const char *output_path = NULL;
+	const char *log_path = NULL;
+	int interval_sec = DEFAULT_INTERVAL_SEC;
+	int duration_sec = 0; /* 0: run until Ctrl-C */
 	int ret = 1;
 	int ncpus;
 	pid_t pid;
 	int err;
+	int opt;
 
-	if (argc != 2 || parse_pid(argv[1], &pid)) {
-		fprintf(stderr, "Usage: %s PID\n", argv[0]);
+	out = stdout;
+	logfp = stderr;
+
+	while ((opt = getopt(argc, argv, "i:o:d:l:vq")) != -1) {
+		switch (opt) {
+		case 'i':
+			interval_sec = atoi(optarg);
+			break;
+		case 'o':
+			output_path = optarg;
+			break;
+		case 'd':
+			duration_sec = atoi(optarg);
+			break;
+		case 'l':
+			log_path = optarg;
+			break;
+		case 'v':
+			verbosity = LOG_VERBOSE;
+			break;
+		case 'q':
+			verbosity = LOG_QUIET;
+			break;
+		default:
+			usage(argv[0]);
+			return 1;
+		}
+	}
+
+	if (optind != argc - 1 || parse_pid(argv[optind], &pid) ||
+	    interval_sec <= 0) {
+		usage(argv[0]);
 		return 1;
+	}
+
+	if (log_path) {
+		logfp = fopen(log_path, "w");
+		if (!logfp) {
+			perror("fopen (log file)");
+			return 1;
+		}
+	}
+
+	if (output_path) {
+		out = fopen(output_path, "w");
+		if (!out) {
+			perror("fopen (output file)");
+			return 1;
+		}
 	}
 
 	ncpus = libbpf_num_possible_cpus();
 	if (ncpus <= 0) {
-		fprintf(stderr, "Cannot determine CPU count: %s\n",
-			strerror(-ncpus));
+		logmsg(LOG_NORMAL, "Cannot determine CPU count: %s\n",
+		       strerror(-ncpus));
 		return 1;
 	}
+	logmsg(LOG_VERBOSE, "Detected %d possible CPU(s)\n", ncpus);
 
 	percpu = calloc(ncpus, sizeof(*percpu));
 	breakdown_percpu = calloc(ncpus, sizeof(*breakdown_percpu));
@@ -533,13 +637,13 @@ int main(int argc, char **argv)
 		calloc(MAX_BREAKDOWN_KEYS, sizeof(*breakdown_entries));
 	if (!percpu || !breakdown_percpu || !breakdown_entries) {
 		perror("calloc");
-		goto out;
+		goto out_cleanup;
 	}
 
 	skel = observer_bpf__open();
 	if (!skel) {
-		fprintf(stderr, "Failed to open BPF object\n");
-		goto out;
+		logmsg(LOG_NORMAL, "Failed to open BPF object\n");
+		goto out_cleanup;
 	}
 	skel->rodata->target_tgid = pid;
 
@@ -547,29 +651,43 @@ int main(int argc, char **argv)
 	if (!err)
 		err = observer_bpf__attach(skel);
 	if (err) {
-		fprintf(stderr, "Failed to load/attach BPF programs: %s\n",
-			strerror(-err));
-		goto out;
+		logmsg(LOG_NORMAL, "Failed to load/attach BPF programs: %s\n",
+		       strerror(-err));
+		goto out_cleanup;
 	}
+	logmsg(LOG_VERBOSE, "BPF programs loaded and attached\n");
 
 	rb = ring_buffer__new(bpf_map__fd(skel->maps.events), handle_event,
 			      NULL, NULL);
 	if (!rb) {
-		fprintf(stderr, "Failed to create ring buffer\n");
-		goto out;
+		logmsg(LOG_NORMAL, "Failed to create ring buffer\n");
+		goto out_cleanup;
 	}
 
 	signal(SIGINT, on_signal);
 	signal(SIGTERM, on_signal);
-	fprintf(stderr, "Watching PID %d; Ctrl-C to stop.\n", pid);
+	logmsg(LOG_NORMAL,
+	       "Watching PID %d (interval %ds%s); Ctrl-C to stop.\n", pid,
+	       interval_sec,
+	       duration_sec > 0 ? ", auto-stop after duration" : "");
 
 	clock_gettime(CLOCK_MONOTONIC, &prev_ts);
+	start_ts = prev_ts;
 
 	while (!stopping) {
 		int waited_ms = 0;
 
+		if (duration_sec > 0) {
+			clock_gettime(CLOCK_MONOTONIC, &cur_ts);
+			if (cur_ts.tv_sec - start_ts.tv_sec >= duration_sec) {
+				logmsg(LOG_VERBOSE,
+				       "Duration elapsed, stopping\n");
+				break;
+			}
+		}
+
 		/* Poll for thread lifecycle events while waiting out the interval. */
-		while (waited_ms < SAMPLE_INTERVAL_SEC * 1000 && !stopping) {
+		while (waited_ms < interval_sec * 1000 && !stopping) {
 			ring_buffer__poll(rb, 100 /* ms */);
 			waited_ms += 100;
 		}
@@ -578,9 +696,9 @@ int main(int argc, char **argv)
 
 		err = read_totals(skel->maps.stats, percpu, ncpus, &cur);
 		if (err) {
-			fprintf(stderr, "Failed to read stats: %s\n",
-				strerror(-err));
-			goto out;
+			logmsg(LOG_NORMAL, "Failed to read stats: %s\n",
+			       strerror(-err));
+			goto out_cleanup;
 		}
 		clock_gettime(CLOCK_MONOTONIC, &cur_ts);
 		delta = cur;
@@ -596,11 +714,15 @@ int main(int argc, char **argv)
 	}
 	ret = 0;
 
-out:
+out_cleanup:
 	ring_buffer__free(rb);
 	observer_bpf__destroy(skel);
 	free(percpu);
 	free(breakdown_percpu);
 	free(breakdown_entries);
+	if (out != stdout)
+		fclose(out);
+	if (logfp != stderr)
+		fclose(logfp);
 	return ret;
 }
