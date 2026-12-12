@@ -1,2 +1,9 @@
 bazel-*
 .vscode/
+.bazelrc.nix
+.nix-bin/
+
+# Claude Code - local assistant notes, not part of the submission
+CLAUDE.md
+.claude/
+__pycache__/

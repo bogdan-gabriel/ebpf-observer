@@ -1,0 +1,380 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>eBPF Observer — trace console</title>
+<style>
+  :root {
+    --bg: #0b0c10;
+    --surface: #15171d;
+    --surface-2: #1a1d24;
+    --line: #262a33;
+    --ink: #e9e6dc;
+    --muted: #8b8e98;
+    --amber: #e8a33d;
+    --blue: #5b9ee8;
+    --green: #4fae7c;
+    --rose: #d9707f;
+    --mono: ui-monospace, "JetBrains Mono", "SFMono-Regular", Menlo, Consolas, "Liberation Mono", monospace;
+    --sans: "IBM Plex Sans", "Segoe UI", system-ui, -apple-system, sans-serif;
+  }
+
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body {
+    margin: 0;
+    background:
+      radial-gradient(ellipse 1200px 600px at 15% -10%, #171a22 0%, transparent 60%),
+      var(--bg);
+    color: var(--ink);
+    font-family: var(--sans);
+    padding: 28px clamp(16px, 4vw, 44px) 60px;
+  }
+
+  ::selection { background: color-mix(in srgb, var(--amber) 35%, transparent); }
+
+  header.top {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 10px 24px;
+    margin-bottom: 22px;
+    padding-bottom: 16px;
+    border-bottom: 1px solid var(--line);
+  }
+  .brand {
+    font-family: var(--mono);
+    font-size: 13px;
+    color: var(--muted);
+    letter-spacing: .02em;
+  }
+  .brand .prompt { color: var(--amber); }
+  h1 {
+    font-family: var(--mono);
+    font-size: 19px;
+    font-weight: 600;
+    margin: 2px 0 0;
+    color: var(--ink);
+    text-wrap: balance;
+  }
+  .sub {
+    font-family: var(--mono);
+    font-size: 12px;
+    color: var(--muted);
+    max-width: 65ch;
+  }
+
+  .picker-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin-bottom: 22px;
+    font-family: var(--mono);
+    font-size: 12.5px;
+    color: var(--muted);
+  }
+  select {
+    background: var(--surface);
+    color: var(--ink);
+    border: 1px solid var(--line);
+    border-radius: 7px;
+    padding: 8px 12px;
+    font-family: var(--mono);
+    font-size: 13.5px;
+    min-width: 280px;
+  }
+  select:focus-visible { outline: 2px solid var(--amber); outline-offset: 2px; }
+
+  .cards {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+    gap: 10px;
+    margin-bottom: 26px;
+  }
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: 9px;
+    padding: 13px 15px;
+    position: relative;
+    overflow: hidden;
+  }
+  .card::before {
+    content: "";
+    position: absolute; inset: 0 auto 0 0;
+    width: 3px;
+    background: var(--tick, var(--muted));
+  }
+  .card .k {
+    font-family: var(--mono);
+    font-size: 10.5px;
+    color: var(--muted);
+    text-transform: uppercase;
+    letter-spacing: .07em;
+  }
+  .card .v {
+    font-family: var(--mono);
+    font-variant-numeric: tabular-nums;
+    font-size: 23px;
+    font-weight: 600;
+    margin-top: 5px;
+    color: var(--ink);
+  }
+
+  .grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 18px;
+  }
+  @media (max-width: 880px) { .grid { grid-template-columns: 1fr; } }
+
+  .panel {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    padding: 15px 16px 12px;
+    border-top: 2px solid var(--accent, var(--line));
+  }
+  .panel h2 {
+    font-family: var(--mono);
+    font-size: 12px;
+    margin: 0 0 2px;
+    color: var(--ink);
+    font-weight: 600;
+    letter-spacing: .01em;
+  }
+  .panel .hint {
+    font-family: var(--mono);
+    font-size: 10.5px;
+    color: var(--muted);
+    margin-bottom: 8px;
+  }
+  canvas { width: 100%; display: block; }
+
+  .block-io {
+    margin-top: 20px;
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    padding: 15px 16px;
+  }
+  .block-io h2 {
+    font-family: var(--mono);
+    font-size: 12px;
+    margin: 0 0 10px;
+    font-weight: 600;
+  }
+  .table-wrap { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-family: var(--mono); font-size: 12.5px; }
+  th, td {
+    text-align: left;
+    padding: 6px 10px;
+    border-bottom: 1px solid var(--line);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+  th { color: var(--muted); font-weight: 500; text-transform: uppercase; font-size: 10.5px; letter-spacing: .05em; }
+
+  footer {
+    margin-top: 28px;
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--muted);
+  }
+</style>
+</head>
+<body>
+
+<header class="top">
+  <div>
+    <div class="brand"><span class="prompt">$</span> observer --trace-console</div>
+    <h1>eBPF Observer — results visualizer</h1>
+    <div class="sub">per-workload syscall telemetry captured by the observer, rendered straight from results/*.json</div>
+  </div>
+</header>
+
+<div class="picker-row">
+  <label for="picker">run:</label>
+  <select id="picker"></select>
+</div>
+
+<div class="cards" id="cards"></div>
+
+<div class="grid">
+  <div class="panel" style="--accent: var(--amber)">
+    <h2>syscalls / s</h2>
+    <div class="hint">per-second rate over the sampling window</div>
+    <canvas id="c_syscalls" height="200"></canvas>
+  </div>
+  <div class="panel" style="--accent: var(--blue)">
+    <h2>cpu_percent</h2>
+    <div class="hint">time on-CPU vs wall clock, per sample</div>
+    <canvas id="c_cpu" height="200"></canvas>
+  </div>
+  <div class="panel" style="--accent: var(--green)">
+    <h2>syscall duration histogram</h2>
+    <div class="hint">summed across the run, 5 latency buckets</div>
+    <canvas id="c_hist" height="200"></canvas>
+  </div>
+  <div class="panel" style="--accent: var(--rose)">
+    <h2>per-syscall breakdown</h2>
+    <div class="hint">top 8 by call count, summed across the run</div>
+    <canvas id="c_breakdown" height="200"></canvas>
+  </div>
+</div>
+
+<div class="block-io">
+  <h2>block I/O — device-level completion latency (summed over the run)</h2>
+  <div class="table-wrap"><table id="t_block_io"></table></div>
+</div>
+
+<footer>regenerate data with <code>python3 visualizer/gen_data.py</code> after re-running run.sh</footer>
+
+<script src="data.js"></script>
+<script>
+const SERIES = { syscalls: "#e8a33d", cpu: "#5b9ee8", hist: "#4fae7c", breakdown: "#d9707f" };
+const picker = document.getElementById("picker");
+const keys = Object.keys(DATA);
+for (const k of keys) {
+  const opt = document.createElement("option");
+  opt.value = k;
+  opt.textContent = DATA[k].label + "   (" + k + ")";
+  picker.appendChild(opt);
+}
+picker.addEventListener("change", () => render(picker.value));
+
+function fmt(n, d = 0) { return (n ?? 0).toLocaleString(undefined, { maximumFractionDigits: d }); }
+function avg(arr) { return arr.length ? arr.reduce((a, b) => a + b, 0) / arr.length : 0; }
+
+function card(label, value, tick) {
+  return `<div class="card" style="--tick:${tick}"><div class="k">${label}</div><div class="v">${value}</div></div>`;
+}
+
+function setupCanvas(canvas) {
+  const dpr = window.devicePixelRatio || 1;
+  const cssW = canvas.clientWidth, cssH = 190;
+  canvas.style.height = cssH + "px";
+  canvas.width = cssW * dpr;
+  canvas.height = cssH * dpr;
+  const ctx = canvas.getContext("2d");
+  ctx.scale(dpr, dpr);
+  return { ctx, w: cssW, h: cssH };
+}
+
+function drawGrid(ctx, w, h, pad) {
+  ctx.strokeStyle = "rgba(255,255,255,0.06)";
+  ctx.lineWidth = 1;
+  for (let i = 0; i <= 3; i++) {
+    const y = pad + (i / 3) * (h - 2 * pad);
+    ctx.beginPath(); ctx.moveTo(pad, y); ctx.lineTo(w - 6, y); ctx.stroke();
+  }
+}
+
+function drawLine(canvas, series, color) {
+  const { ctx, w, h } = setupCanvas(canvas);
+  const pad = 22;
+  ctx.clearRect(0, 0, w, h);
+  drawGrid(ctx, w, h, pad);
+  if (series.length === 0) {
+    ctx.fillStyle = "#8b8e98"; ctx.font = "11px monospace";
+    ctx.fillText("no samples", pad, h / 2);
+    return;
+  }
+  const max = Math.max(1, ...series);
+  const pts = series.map((v, i) => ({
+    x: pad + (series.length === 1 ? 0 : (i / (series.length - 1)) * (w - pad - 10)),
+    y: h - pad - (v / max) * (h - 2 * pad),
+  }));
+
+  // area fill
+  const grad = ctx.createLinearGradient(0, pad, 0, h - pad);
+  grad.addColorStop(0, color + "55");
+  grad.addColorStop(1, color + "00");
+  ctx.beginPath();
+  ctx.moveTo(pts[0].x, h - pad);
+  pts.forEach(p => ctx.lineTo(p.x, p.y));
+  ctx.lineTo(pts[pts.length - 1].x, h - pad);
+  ctx.closePath();
+  ctx.fillStyle = grad;
+  ctx.fill();
+
+  // line
+  ctx.beginPath();
+  pts.forEach((p, i) => i === 0 ? ctx.moveTo(p.x, p.y) : ctx.lineTo(p.x, p.y));
+  ctx.strokeStyle = color;
+  ctx.lineWidth = 2;
+  ctx.stroke();
+
+  // endpoint marker
+  const last = pts[pts.length - 1];
+  ctx.beginPath();
+  ctx.arc(last.x, last.y, 3.5, 0, Math.PI * 2);
+  ctx.fillStyle = color;
+  ctx.fill();
+
+  ctx.fillStyle = "#8b8e98";
+  ctx.font = "11px monospace";
+  ctx.fillText(fmt(max), pad, 13);
+}
+
+function drawBars(canvas, labels, values, color) {
+  const { ctx, w, h } = setupCanvas(canvas);
+  const pad = 22;
+  ctx.clearRect(0, 0, w, h);
+  drawGrid(ctx, w, h, pad);
+  if (values.length === 0) {
+    ctx.fillStyle = "#8b8e98"; ctx.font = "11px monospace";
+    ctx.fillText("no data", pad, h / 2);
+    return;
+  }
+  const max = Math.max(1, ...values);
+  const n = values.length, bw = (w - pad - 10) / n;
+  values.forEach((v, i) => {
+    const bh = Math.max(1, (v / max) * (h - 2 * pad));
+    const x = pad + i * bw + bw * 0.18;
+    ctx.fillStyle = color;
+    ctx.fillRect(x, h - pad - bh, bw * 0.64, bh);
+    ctx.fillStyle = "#c9ccd6";
+    ctx.font = "10px monospace";
+    ctx.textAlign = "center";
+    const lbl = labels[i].length > 9 ? labels[i].slice(0, 8) + "…" : labels[i];
+    ctx.fillText(lbl, x + bw * 0.32, h - pad + 13);
+    ctx.fillText(fmt(v), x + bw * 0.32, h - pad - bh - 5);
+  });
+  ctx.textAlign = "left";
+}
+
+function render(key) {
+  const d = DATA[key];
+  const samples = d.samples;
+  const syscalls = samples.map(s => s.syscall_count || 0);
+  const cpu = samples.map(s => s.cpu_percent || 0);
+  const avgSyscalls = avg(syscalls), avgCpu = avg(cpu);
+
+  document.getElementById("cards").innerHTML = [
+    card("syscalls/s", fmt(avgSyscalls), SERIES.syscalls),
+    card("cpu%", fmt(avgCpu, 1) + "%", SERIES.cpu),
+    card("context sw/s", fmt(avg(samples.map(s => s.context_switches || 0))), "#8b8e98"),
+    card("off-cpu ms/1000", fmt(avg(samples.map(s => s.off_cpu_time_ms || 0))), "#8b8e98"),
+    card("samples", samples.length, "#8b8e98"),
+  ].join("");
+
+  drawLine(document.getElementById("c_syscalls"), syscalls, SERIES.syscalls);
+  drawLine(document.getElementById("c_cpu"), cpu, SERIES.cpu);
+  drawBars(document.getElementById("c_hist"), BUCKET_LABELS, d.duration_hist_total, SERIES.hist);
+
+  const top = Object.entries(d.breakdown).sort((a, b) => b[1].count - a[1].count).slice(0, 8);
+  drawBars(document.getElementById("c_breakdown"), top.map(e => e[0]), top.map(e => e[1].count), SERIES.breakdown);
+
+  const bio = d.block_io;
+  document.getElementById("t_block_io").innerHTML =
+    "<tr><th>requests</th>" + BUCKET_LABELS.map(l => `<th>${l}</th>`).join("") + "</tr>" +
+    "<tr><td>" + fmt(bio.requests) + "</td>" + bio.hist.map(v => `<td>${fmt(v)}</td>`).join("") + "</tr>";
+}
+
+render(keys[0]);
+window.addEventListener("resize", () => render(picker.value));
+</script>
+</body>
+</html>
