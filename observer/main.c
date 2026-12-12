@@ -19,6 +19,12 @@
 
 #define DEFAULT_INTERVAL_SEC 1
 
+/* BONUS (README observer features: observe several processes at once).
+ * Must match MAX_TARGETS in observer.bpf.c -- both sides size
+ * target_tgids[]/stats[]/rss[] from this same number.
+ */
+#define MAX_TARGETS 4
+
 static volatile sig_atomic_t stopping;
 
 static void on_signal(int sign)
@@ -57,15 +63,17 @@ static void usage(const char *prog)
 	fprintf(stderr,
 		"Usage: %s [-i interval_sec] [-o output_file] [-d "
 		"duration_sec]\n"
-		"          [-l log_file] [-v | -q] PID\n"
+		"          [-l log_file] [-v | -q] PID [PID...]\n"
 		"  -i  sampling interval in seconds (default %d)\n"
 		"  -o  write JSON samples/events here instead of stdout\n"
 		"  -d  stop automatically after this many seconds (default: "
 		"run until Ctrl-C)\n"
 		"  -l  write diagnostic messages here instead of stderr\n"
 		"  -v  verbose diagnostics; -q  suppress non-fatal "
-		"diagnostics\n",
-		prog, DEFAULT_INTERVAL_SEC);
+		"diagnostics\n"
+		"  PID [PID...]  one to %d processes to observe at once\n"
+		"                (BONUS: e.g. a producer and its consumer)\n",
+		prog, DEFAULT_INTERVAL_SEC, MAX_TARGETS);
 }
 
 static int parse_pid(const char *str, pid_t *pid)
@@ -116,6 +124,12 @@ static void stats_add(struct syscall_stats *dst,
 	dst->io_errors += src->io_errors;
 
 	dst->page_faults += src->page_faults;
+}
+
+static void block_io_stats_add(struct block_io_stats *dst,
+			       const struct block_io_stats *src)
+{
+	int b;
 
 	for (b = 0; b < SYSCALL_HIST_BUCKETS; b++)
 		dst->block_io_hist[b] += src->block_io_hist[b];
@@ -157,24 +171,32 @@ static void stats_sub(struct syscall_stats *dst,
 	dst->io_errors -= src->io_errors;
 
 	dst->page_faults -= src->page_faults;
+}
+
+static void block_io_stats_sub(struct block_io_stats *dst,
+			       const struct block_io_stats *src)
+{
+	int b;
 
 	for (b = 0; b < SYSCALL_HIST_BUCKETS; b++)
 		dst->block_io_hist[b] -= src->block_io_hist[b];
 	dst->block_io_requests -= src->block_io_requests;
 }
 
-static int read_totals(const struct bpf_map *map, struct syscall_stats *percpu,
-		       int ncpus, struct syscall_stats *total)
+static int read_totals(const struct bpf_map *map, __u32 idx,
+		       struct syscall_stats *percpu, int ncpus,
+		       struct syscall_stats *total)
 {
-	__u32 zero = 0;
 	int cpu;
 	int err;
 
 	/*
-	 * TODO 6: stats is a PERCPU_ARRAY. Read key 0 into percpu (one entry
-	 * per CPU) with bpf_map__lookup_elem() and sum all entries into total.
+	 * TODO 6: stats is a PERCPU_ARRAY. Read key idx into percpu (one
+	 * entry per CPU) with bpf_map__lookup_elem() and sum all entries
+	 * into total. idx used to always be 0 (single-target observer);
+	 * it's now which target slot we're reading (BONUS: multi-process).
 	 */
-	err = bpf_map__lookup_elem(map, &zero, sizeof(zero), percpu,
+	err = bpf_map__lookup_elem(map, &idx, sizeof(idx), percpu,
 				   ncpus * sizeof(*percpu), 0);
 	if (err)
 		return err;
@@ -185,15 +207,38 @@ static int read_totals(const struct bpf_map *map, struct syscall_stats *percpu,
 	return 0;
 }
 
-/* BONUS (README #2 RSS): read the single shared snapshot cell -- a plain
- * ARRAY, so one lookup (no per-CPU summing) gives the latest value as-is.
+/* BONUS (README #11 block I/O): system-wide, not per-target -- see
+ * block_io_stats_map in observer.bpf.c. Single slot, no per-CPU summing
+ * needed beyond the usual PERCPU_ARRAY pattern (one shared counter set,
+ * same as `stats` used to be before multi-target support).
  */
-static unsigned long long read_rss_bytes(const struct bpf_map *map)
+static int read_block_io_totals(const struct bpf_map *map,
+				struct block_io_stats *percpu, int ncpus,
+				struct block_io_stats *total)
 {
 	__u32 zero = 0;
+	int cpu;
+	int err;
+
+	err = bpf_map__lookup_elem(map, &zero, sizeof(zero), percpu,
+				   ncpus * sizeof(*percpu), 0);
+	if (err)
+		return err;
+
+	memset(total, 0, sizeof(*total));
+	for (cpu = 0; cpu < ncpus; cpu++)
+		block_io_stats_add(total, &percpu[cpu]);
+	return 0;
+}
+
+/* BONUS (README #2 RSS): read one target's snapshot cell -- a plain ARRAY,
+ * so one lookup (no per-CPU summing) gives the latest value as-is.
+ */
+static unsigned long long read_rss_bytes(const struct bpf_map *map, __u32 idx)
+{
 	struct rss_pages r = {0};
 
-	if (bpf_map__lookup_elem(map, &zero, sizeof(zero), &r, sizeof(r), 0))
+	if (bpf_map__lookup_elem(map, &idx, sizeof(idx), &r, sizeof(r), 0))
 		return 0;
 	/* Resident = file-backed + anonymous + shared memory; swapped-out
 	 * entries (RSS_SWAPENTS) aren't physically in RAM, so they're excluded.
@@ -268,14 +313,27 @@ static void print_sample(pid_t pid, const struct syscall_stats *s,
 	fprintf(out, ",\"page_faults\":%llu",
 		(unsigned long long)s->page_faults);
 	fprintf(out, ",\"rss_bytes\":%llu", rss_bytes);
+	fprintf(out, "}\n");
+	fflush(out);
+}
+
+/* BONUS (README #11 block I/O): printed once per interval, not per target
+ * (see struct block_io_stats in observer.h for why it has no target of
+ * its own to attach to).
+ */
+static void print_block_io(const struct block_io_stats *s)
+{
+	int b;
+
+	fprintf(out, "{\"timestamp\":%lld,\"event\":\"block_io\"",
+		(long long)time(NULL));
 	fprintf(out, ",\"block_io_requests\":%llu",
 		(unsigned long long)s->block_io_requests);
 	fprintf(out, ",\"block_io_latency_histogram_us\":[");
 	for (b = 0; b < SYSCALL_HIST_BUCKETS; b++)
 		fprintf(out, "%s%llu", b ? "," : "",
 			(unsigned long long)s->block_io_hist[b]);
-	fprintf(out, "]");
-	fprintf(out, "}\n");
+	fprintf(out, "]}\n");
 	fflush(out);
 }
 
@@ -567,7 +625,16 @@ static int collect_and_reset_breakdown(struct bpf_map *map, int ncpus,
 	return n;
 }
 
-static void print_breakdown(pid_t pid, struct breakdown_entry *entries, int n)
+/* BONUS (observe several processes at once): the breakdown map (like
+ * block_io_stats_map) is global, not per-target -- see
+ * collect_and_reset_breakdown's call site. So its output is explicitly
+ * labeled with EVERY observed pid ("pids", plural), not attributed to a
+ * single one; printing it under one target's "pid" would misleadingly
+ * imply it's only that target's syscalls when it's really all of them
+ * combined.
+ */
+static void print_breakdown(const pid_t *pids, int ntargets,
+			    struct breakdown_entry *entries, int n)
 {
 	struct breakdown_entry sorted[MAX_BREAKDOWN_KEYS];
 	int top_n;
@@ -589,10 +656,12 @@ static void print_breakdown(pid_t pid, struct breakdown_entry *entries, int n)
 		sorted[j + 1] = key;
 	}
 
-	fprintf(out,
-		"{\"timestamp\":%lld,\"event\":\"syscall_breakdown\",\"pid\":%"
-		"d",
-		(long long)time(NULL), pid);
+	fprintf(out, "{\"timestamp\":%lld,\"event\":\"syscall_breakdown\"",
+		(long long)time(NULL));
+	fprintf(out, ",\"pids\":[");
+	for (i = 0; i < ntargets; i++)
+		fprintf(out, "%s%d", i ? "," : "", pids[i]);
+	fprintf(out, "]");
 	fprintf(out, ",\"breakdown\":{");
 	for (i = 0; i < n; i++) {
 		fprintf(out, "%s\"", i ? "," : "");
@@ -628,8 +697,10 @@ static double timespec_diff_ms(const struct timespec *a,
 
 int main(int argc, char **argv)
 {
-	struct syscall_stats prev = {0}, cur, delta;
+	struct syscall_stats prev[MAX_TARGETS], cur, delta;
+	struct block_io_stats block_io_prev = {0}, block_io_cur, block_io_delta;
 	struct syscall_stats *percpu = NULL;
+	struct block_io_stats *block_io_percpu = NULL;
 	struct syscall_breakdown_stat *breakdown_percpu = NULL;
 	struct breakdown_entry *breakdown_entries = NULL;
 	struct observer_bpf *skel = NULL;
@@ -639,12 +710,15 @@ int main(int argc, char **argv)
 	const char *log_path = NULL;
 	int interval_sec = DEFAULT_INTERVAL_SEC;
 	int duration_sec = 0; /* 0: run until Ctrl-C */
+	pid_t pids[MAX_TARGETS];
+	int ntargets = 0;
 	int ret = 1;
 	int ncpus;
-	pid_t pid;
 	int err;
 	int opt;
+	int i;
 
+	memset(prev, 0, sizeof(prev));
 	out = stdout;
 	logfp = stderr;
 
@@ -674,10 +748,17 @@ int main(int argc, char **argv)
 		}
 	}
 
-	if (optind != argc - 1 || parse_pid(argv[optind], &pid) ||
-	    interval_sec <= 0) {
+	/* BONUS (README observer features): one to MAX_TARGETS PIDs. */
+	ntargets = argc - optind;
+	if (ntargets < 1 || ntargets > MAX_TARGETS || interval_sec <= 0) {
 		usage(argv[0]);
 		return 1;
+	}
+	for (i = 0; i < ntargets; i++) {
+		if (parse_pid(argv[optind + i], &pids[i])) {
+			usage(argv[0]);
+			return 1;
+		}
 	}
 
 	if (log_path) {
@@ -705,10 +786,12 @@ int main(int argc, char **argv)
 	logmsg(LOG_VERBOSE, "Detected %d possible CPU(s)\n", ncpus);
 
 	percpu = calloc(ncpus, sizeof(*percpu));
+	block_io_percpu = calloc(ncpus, sizeof(*block_io_percpu));
 	breakdown_percpu = calloc(ncpus, sizeof(*breakdown_percpu));
 	breakdown_entries =
 		calloc(MAX_BREAKDOWN_KEYS, sizeof(*breakdown_entries));
-	if (!percpu || !breakdown_percpu || !breakdown_entries) {
+	if (!percpu || !block_io_percpu || !breakdown_percpu ||
+	    !breakdown_entries) {
 		perror("calloc");
 		goto out_cleanup;
 	}
@@ -718,7 +801,8 @@ int main(int argc, char **argv)
 		logmsg(LOG_NORMAL, "Failed to open BPF object\n");
 		goto out_cleanup;
 	}
-	skel->rodata->target_tgid = pid;
+	for (i = 0; i < ntargets; i++)
+		skel->rodata->target_tgids[i] = pids[i];
 
 	err = observer_bpf__load(skel);
 	if (!err)
@@ -740,10 +824,21 @@ int main(int argc, char **argv)
 
 	signal(SIGINT, on_signal);
 	signal(SIGTERM, on_signal);
-	logmsg(LOG_NORMAL,
-	       "Watching PID %d (interval %ds%s); Ctrl-C to stop.\n", pid,
-	       interval_sec,
-	       duration_sec > 0 ? ", auto-stop after duration" : "");
+	if (verbosity >= LOG_NORMAL) {
+		char pidlist[MAX_TARGETS * 12] = "";
+		char buf[12];
+
+		for (i = 0; i < ntargets; i++) {
+			snprintf(buf, sizeof(buf), "%s%d", i ? ", " : "",
+				 pids[i]);
+			strncat(pidlist, buf,
+				sizeof(pidlist) - strlen(pidlist) - 1);
+		}
+		logmsg(LOG_NORMAL,
+		       "Watching PID(s) %s (interval %ds%s); Ctrl-C to stop.\n",
+		       pidlist, interval_sec,
+		       duration_sec > 0 ? ", auto-stop after duration" : "");
+	}
 
 	clock_gettime(CLOCK_MONOTONIC, &prev_ts);
 	start_ts = prev_ts;
@@ -768,24 +863,40 @@ int main(int argc, char **argv)
 		if (stopping)
 			break; /* don't emit a partial interval */
 
-		err = read_totals(skel->maps.stats, percpu, ncpus, &cur);
-		if (err) {
-			logmsg(LOG_NORMAL, "Failed to read stats: %s\n",
-			       strerror(-err));
-			goto out_cleanup;
-		}
 		clock_gettime(CLOCK_MONOTONIC, &cur_ts);
-		delta = cur;
-		stats_sub(&delta, &prev);
-		prev = cur;
-		print_sample(pid, &delta, timespec_diff_ms(&cur_ts, &prev_ts),
-			     read_rss_bytes(skel->maps.rss));
+
+		/* BONUS (README observer features): one sample per target. */
+		for (i = 0; i < ntargets; i++) {
+			err = read_totals(skel->maps.stats, (__u32)i, percpu,
+					  ncpus, &cur);
+			if (err) {
+				logmsg(LOG_NORMAL, "Failed to read stats: %s\n",
+				       strerror(-err));
+				goto out_cleanup;
+			}
+			delta = cur;
+			stats_sub(&delta, &prev[i]);
+			prev[i] = cur;
+			print_sample(pids[i], &delta,
+				     timespec_diff_ms(&cur_ts, &prev_ts),
+				     read_rss_bytes(skel->maps.rss, (__u32)i));
+		}
 		prev_ts = cur_ts;
+
+		err = read_block_io_totals(skel->maps.block_io_stats_map,
+					   block_io_percpu, ncpus,
+					   &block_io_cur);
+		if (!err) {
+			block_io_delta = block_io_cur;
+			block_io_stats_sub(&block_io_delta, &block_io_prev);
+			block_io_prev = block_io_cur;
+			print_block_io(&block_io_delta);
+		}
 
 		err = collect_and_reset_breakdown(skel->maps.syscall_breakdown,
 						  ncpus, breakdown_percpu,
 						  breakdown_entries);
-		print_breakdown(pid, breakdown_entries, err);
+		print_breakdown(pids, ntargets, breakdown_entries, err);
 	}
 	ret = 0;
 
@@ -793,6 +904,7 @@ out_cleanup:
 	ring_buffer__free(rb);
 	observer_bpf__destroy(skel);
 	free(percpu);
+	free(block_io_percpu);
 	free(breakdown_percpu);
 	free(breakdown_entries);
 	if (out != stdout)

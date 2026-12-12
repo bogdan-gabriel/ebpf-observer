@@ -11,9 +11,15 @@
 /* BONUS (README #12): max frames captured per stack trace. */
 #define MAX_STACK_DEPTH 127
 
+/* BONUS (README observer features: observe several processes at once). */
+#define MAX_TARGETS 4
+
 char LICENSE[] SEC("license") = "Dual BSD/GPL";
 
-const volatile __u32 target_tgid;
+/* Unused slots are 0; tgid 0 never belongs to a real userspace process, so
+ * no masking/count is needed to tell "configured" apart from "empty".
+ */
+const volatile __u32 target_tgids[MAX_TARGETS];
 
 /* Syscall entry time per thread */
 struct {
@@ -23,12 +29,29 @@ struct {
 	__type(value, __u64); /* entry time, ns */
 } syscall_start SEC(".maps");
 
+/* One slot per observed target (by index into target_tgids), not per-syscall:
+ * all the per-interval counters for one target still live in a single
+ * struct syscall_stats, same as the single-target version.
+ */
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, MAX_TARGETS);
+	__type(key, __u32);
+	__type(value, struct syscall_stats);
+} stats SEC(".maps");
+
+/*
+ * BONUS (README #11 block I/O). Kept OUT of the per-target `stats` map on
+ * purpose: block request completion is system-wide (see on_block_rq_complete
+ * below), not attributable to any one observed target, so it doesn't have a
+ * target index to be keyed by. One shared slot for the whole system.
+ */
 struct {
 	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
 	__uint(max_entries, 1);
 	__type(key, __u32);
-	__type(value, struct syscall_stats);
-} stats SEC(".maps");
+	__type(value, struct block_io_stats);
+} block_io_stats_map SEC(".maps");
 
 /* BONUS: off-CPU start time per thread, keyed by pid_tgid. */
 struct {
@@ -94,7 +117,7 @@ struct {
  */
 struct {
 	__uint(type, BPF_MAP_TYPE_ARRAY);
-	__uint(max_entries, 1);
+	__uint(max_entries, MAX_TARGETS);
 	__type(key, __u32);
 	__type(value, struct rss_pages);
 } rss SEC(".maps");
@@ -115,28 +138,43 @@ struct {
 	__type(value, __u64);
 } block_io_start SEC(".maps");
 
+/*
+ * BONUS (README observer features: observe several processes at once).
+ * Returns the matching slot in target_tgids[], or -1 if tgid isn't one of
+ * our targets. The loop bound is the compile-time constant MAX_TARGETS,
+ * not a runtime value, so the verifier can see it's bounded.
+ */
+static __always_inline int target_index(__u32 tgid)
+{
+	int i;
+
+	for (i = 0; i < MAX_TARGETS; i++) {
+		if (target_tgids[i] != 0 && target_tgids[i] == tgid)
+			return i;
+	}
+	return -1;
+}
+
 static __always_inline bool is_target(__u64 pid_tgid)
 {
-	return (pid_tgid >> 32) == target_tgid;
+	return target_index((__u32)(pid_tgid >> 32)) >= 0;
 }
 
 /*
- * Rebuilds the pid_tgid of the target's main thread, assuming it is
- * single-threaded (true for our three workloads, so TID == TGID). Needed in
- * on_sched_switch(): the incoming ("next") task isn't running yet, so we
- * only get its raw TID from the tracepoint, not a pid_tgid we can look up
- * with directly.
+ * Rebuilds the pid_tgid of one target's main thread from its tgid, assuming
+ * it is single-threaded (true for our three workloads, so TID == TGID).
+ * Needed in on_sched_switch(): the incoming ("next") task isn't running
+ * yet, so we only get its raw TID from the tracepoint, not a pid_tgid we
+ * can look up with directly.
  */
-static __always_inline __u64 target_pid_tgid(void)
+static __always_inline __u64 pid_tgid_from_tgid(__u32 tgid)
 {
-	return (__u64)target_tgid << 32 | target_tgid;
+	return (__u64)tgid << 32 | tgid;
 }
 
-static __always_inline struct syscall_stats *this_cpu_stats(void)
+static __always_inline struct syscall_stats *this_cpu_stats(__u32 idx)
 {
-	__u32 zero = 0;
-
-	return bpf_map_lookup_elem(&stats, &zero);
+	return bpf_map_lookup_elem(&stats, &idx);
 }
 
 /* x86_64 syscall numbers for the read/write-family syscalls we classify
@@ -208,14 +246,15 @@ int on_sys_enter(void *ctx)
 	__u64 pid_tgid = bpf_get_current_pid_tgid();
 	__u64 ts;
 	struct syscall_stats *s;
+	int idx = target_index((__u32)(pid_tgid >> 32));
 
 	(void)ctx;
-	if (!is_target(pid_tgid))
+	if (idx < 0)
 		return 0;
 
 	ts = bpf_ktime_get_ns();
 	if (bpf_map_update_elem(&syscall_start, &pid_tgid, &ts, BPF_ANY)) {
-		s = this_cpu_stats();
+		s = this_cpu_stats(idx);
 		if (s)
 			s->start_failures++;
 	}
@@ -236,11 +275,12 @@ int on_sys_exit(struct trace_event_raw_sys_exit *ctx)
 	struct syscall_stats *s;
 	__u64 *start;
 	__u64 ns;
+	int idx = target_index((__u32)(pid_tgid >> 32));
 
-	if (!is_target(pid_tgid))
+	if (idx < 0)
 		return 0;
 
-	s = this_cpu_stats();
+	s = this_cpu_stats(idx);
 	if (!s)
 		return 0;
 
@@ -306,8 +346,8 @@ int on_sys_exit(struct trace_event_raw_sys_exit *ctx)
 SEC("tracepoint/kmem/rss_stat")
 int on_rss_stat(struct trace_event_raw_rss_stat *ctx)
 {
-	__u32 zero = 0;
 	struct rss_pages *r;
+	__u32 idx;
 	/*
 	 * Cache ctx->member in a local once: the verifier tracks bounds on
 	 * values loaded into registers, not on the memory address they came
@@ -316,13 +356,16 @@ int on_rss_stat(struct trace_event_raw_rss_stat *ctx)
 	 * bound away and the verifier rejects the array access.
 	 */
 	int member = ctx->member;
+	int target_idx =
+		target_index((__u32)(bpf_get_current_pid_tgid() >> 32));
 
-	if (!is_target(bpf_get_current_pid_tgid()))
+	if (target_idx < 0)
 		return 0;
 	if (member < 0 || member >= RSS_MEMBER_COUNT)
 		return 0;
 
-	r = bpf_map_lookup_elem(&rss, &zero);
+	idx = (__u32)target_idx;
+	r = bpf_map_lookup_elem(&rss, &idx);
 	if (r)
 		/*
 		 * Despite the tracepoint field being named "curr", it is a
@@ -342,10 +385,11 @@ int on_rss_stat(struct trace_event_raw_rss_stat *ctx)
 static __always_inline void count_page_fault(void)
 {
 	struct syscall_stats *s;
+	int idx = target_index((__u32)(bpf_get_current_pid_tgid() >> 32));
 
-	if (!is_target(bpf_get_current_pid_tgid()))
+	if (idx < 0)
 		return;
-	s = this_cpu_stats();
+	s = this_cpu_stats(idx);
 	if (s)
 		s->page_faults++;
 }
@@ -375,18 +419,20 @@ int on_sched_switch(struct trace_event_raw_sched_switch *ctx)
 	 * bpf_get_current_pid_tgid() is exactly prev's pid_tgid. The
 	 * incoming ("next") task isn't running yet, so we only have its raw
 	 * TID (ctx->next_pid). Our three workloads are single-threaded, so
-	 * TID == TGID and comparing it straight to target_tgid is correct;
-	 * a multi-threaded target would need a TID->TGID map to do this
-	 * properly.
+	 * TID == TGID and comparing it straight to a target tgid is
+	 * correct; a multi-threaded target would need a TID->TGID map to do
+	 * this properly.
 	 */
 	__u64 prev_pid_tgid = bpf_get_current_pid_tgid();
 	__u64 now = bpf_ktime_get_ns();
 	struct syscall_stats *s;
+	int prev_idx = target_index((__u32)(prev_pid_tgid >> 32));
+	int next_idx = target_index((__u32)ctx->next_pid);
 
-	if (is_target(prev_pid_tgid)) {
+	if (prev_idx >= 0) {
 		__u64 *on_start;
 
-		s = this_cpu_stats();
+		s = this_cpu_stats(prev_idx);
 		if (s) {
 			s->context_switches++;
 			bpf_map_update_elem(&offcpu_start, &prev_pid_tgid, &now,
@@ -420,8 +466,8 @@ int on_sched_switch(struct trace_event_raw_sched_switch *ctx)
 					    &now, BPF_ANY);
 	}
 
-	if ((__u32)ctx->next_pid == target_tgid) {
-		__u64 next_pid_tgid = target_pid_tgid();
+	if (next_idx >= 0) {
+		__u64 next_pid_tgid = pid_tgid_from_tgid((__u32)ctx->next_pid);
 		__u64 *start =
 			bpf_map_lookup_elem(&offcpu_start, &next_pid_tgid);
 		__u64 *run_start;
@@ -429,7 +475,7 @@ int on_sched_switch(struct trace_event_raw_sched_switch *ctx)
 		if (start) {
 			__u64 dur = now - *start;
 
-			s = this_cpu_stats();
+			s = this_cpu_stats(next_idx);
 			if (s) {
 				s->off_cpu_time_ns += dur;
 				s->off_cpu_hist[duration_bucket(dur)]++;
@@ -447,7 +493,7 @@ int on_sched_switch(struct trace_event_raw_sched_switch *ctx)
 		if (run_start) {
 			__u64 rdur = now - *run_start;
 
-			s = this_cpu_stats();
+			s = this_cpu_stats(next_idx);
 			if (s) {
 				s->runnable_delay_ns += rdur;
 				s->runnable_delay_hist[duration_bucket(rdur)]++;
@@ -475,17 +521,18 @@ static __always_inline void handle_wakeup(__u32 pid)
 	__u64 *blocked;
 	__u64 now;
 	struct syscall_stats *s;
+	int idx = target_index(pid);
 
-	if (pid != target_tgid)
+	if (idx < 0)
 		return;
 
-	pid_tgid = target_pid_tgid();
+	pid_tgid = pid_tgid_from_tgid(pid);
 	blocked = bpf_map_lookup_elem(&blocked_start, &pid_tgid);
 	if (!blocked)
 		return; /* wasn't blocked (e.g. spurious/self wakeup) */
 
 	now = bpf_ktime_get_ns();
-	s = this_cpu_stats();
+	s = this_cpu_stats(idx);
 	if (s) {
 		__u64 dur = now - *blocked;
 
@@ -521,11 +568,12 @@ int on_cpu_migrate(struct trace_event_raw_sched_migrate_task *ctx)
 	 * on_sched_switch().
 	 */
 	struct syscall_stats *s;
+	int idx = target_index((__u32)ctx->pid);
 
-	if ((__u32)ctx->pid != target_tgid)
+	if (idx < 0)
 		return 0;
 
-	s = this_cpu_stats();
+	s = this_cpu_stats(idx);
 	if (s)
 		s->cpu_migrations++;
 	return 0;
@@ -602,7 +650,8 @@ int on_block_rq_complete(struct trace_event_raw_block_rq_completion *ctx)
 		.sector = ctx->sector,
 	};
 	__u64 *start = bpf_map_lookup_elem(&block_io_start, &key);
-	struct syscall_stats *s;
+	struct block_io_stats *s;
+	__u32 zero = 0;
 	__u64 ns;
 
 	if (!start)
@@ -612,15 +661,14 @@ int on_block_rq_complete(struct trace_event_raw_block_rq_completion *ctx)
 	bpf_map_delete_elem(&block_io_start, &key);
 
 	/*
-	 * Deliberately NOT filtered by is_target(): this tracepoint usually
-	 * fires in interrupt/softirq context, not the issuing process's own
+	 * Deliberately NOT filtered by target: this tracepoint usually fires
+	 * in interrupt/softirq context, not the issuing process's own
 	 * context, so there is no meaningful pid_tgid to check here (see
-	 * the comment on syscall_stats.block_io_requests in observer.h).
-	 * this_cpu_stats() is still the right accumulator: it's a
-	 * system-wide PERCPU_ARRAY, same summing story as every other
-	 * counter, just not gated by which process is "current".
+	 * the comment on struct block_io_stats in observer.h). Uses its own
+	 * single-slot map, not the per-target `stats`: there's no target
+	 * index to key by.
 	 */
-	s = this_cpu_stats();
+	s = bpf_map_lookup_elem(&block_io_stats_map, &zero);
 	if (s) {
 		s->block_io_requests++;
 		s->block_io_hist[duration_bucket(ns)]++;

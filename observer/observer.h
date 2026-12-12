@@ -43,13 +43,18 @@ struct syscall_stats {
 	 * classification is available" -- here, it isn't).
 	 */
 	__u64 page_faults;
-	/*
-	 * BONUS (README #11 block I/O latency). System-wide/device-level, not
-	 * filtered to the target: completion of a block request often runs
-	 * in a different task (interrupt/softirq context) than the one that
-	 * issued it, so per-process attribution isn't reliably available --
-	 * README explicitly allows reporting at device level in that case.
-	 */
+};
+
+/*
+ * BONUS (README #11 block I/O latency). System-wide/device-level, not
+ * per-target: completion of a block request often runs in a different task
+ * (interrupt/softirq context) than the one that issued it, so per-process
+ * attribution isn't reliably available -- README explicitly allows
+ * reporting at device level in that case. Kept separate from
+ * syscall_stats, which is now per-target (see MAX_TARGETS in
+ * observer.bpf.c): this has no target to be keyed by.
+ */
+struct block_io_stats {
 	__u64 block_io_requests;
 	__u64 block_io_hist[SYSCALL_HIST_BUCKETS];
 };
