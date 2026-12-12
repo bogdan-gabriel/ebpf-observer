@@ -47,13 +47,18 @@ static void stats_add(struct syscall_stats *dst,
 	dst->errors += src->errors;
 	dst->unmatched_exits += src->unmatched_exits;
 	dst->start_failures += src->start_failures;
+
+	for (b = 0; b < SYSCALL_HIST_BUCKETS; b++)
+		dst->off_cpu_hist[b] += src->off_cpu_hist[b];
+	dst->context_switches += src->context_switches;
+	dst->off_cpu_time_ns += src->off_cpu_time_ns;
 }
 
 static void stats_sub(struct syscall_stats *dst,
 			  const struct syscall_stats *src)
 {
 	/* TODO 5: dst -= src, field by field (see stats_add()). */
-    int b;
+	int b;
 
     for (b = 0; b < SYSCALL_HIST_BUCKETS; b++)
         dst->duration_hist[b] -= src->duration_hist[b];
@@ -62,6 +67,10 @@ static void stats_sub(struct syscall_stats *dst,
     dst->unmatched_exits -= src->unmatched_exits;
     dst->start_failures -= src->start_failures;
 
+	for (b = 0; b < SYSCALL_HIST_BUCKETS; b++)
+		dst->off_cpu_hist[b] -= src->off_cpu_hist[b];
+	dst->context_switches -= src->context_switches;
+	dst->off_cpu_time_ns -= src->off_cpu_time_ns;
 }
 
 static int read_totals(const struct bpf_map *map, struct syscall_stats *percpu,
@@ -75,14 +84,14 @@ static int read_totals(const struct bpf_map *map, struct syscall_stats *percpu,
 	 * TODO 6: stats is a PERCPU_ARRAY. Read key 0 into percpu (one entry
 	 * per CPU) with bpf_map__lookup_elem() and sum all entries into total.
 	 */
-	(void)map;
-	(void)percpu;
-	(void)ncpus;
-	(void)zero;
-	(void)cpu;
-	(void)err;
-	(void)stats_add;
+	err = bpf_map__lookup_elem(map, &zero, sizeof(zero), percpu,
+				    ncpus * sizeof(*percpu), 0);
+	if (err)
+		return err;
+
 	memset(total, 0, sizeof(*total));
+	for (cpu = 0; cpu < ncpus; cpu++)
+		stats_add(total, &percpu[cpu]);
 	return 0;
 }
 
@@ -105,6 +114,15 @@ static void print_sample(pid_t pid, const struct syscall_stats *s)
 	for (b = 0; b < SYSCALL_HIST_BUCKETS; b++)
 		printf("%s%llu", b ? "," : "",
 			   (unsigned long long)s->duration_hist[b]);
+	printf("]");
+	printf(",\"context_switches\":%llu",
+		   (unsigned long long)s->context_switches);
+	printf(",\"off_cpu_time_ms\":%llu",
+		   (unsigned long long)(s->off_cpu_time_ns / 1000000ULL));
+	printf(",\"off_cpu_histogram_us\":[");
+	for (b = 0; b < SYSCALL_HIST_BUCKETS; b++)
+		printf("%s%llu", b ? "," : "",
+			   (unsigned long long)s->off_cpu_hist[b]);
 	printf("]}\n");
 	fflush(stdout);
 }

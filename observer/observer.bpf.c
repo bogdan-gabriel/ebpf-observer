@@ -24,9 +24,29 @@ struct {
 	__type(value, struct syscall_stats);
 } stats SEC(".maps");
 
+/* BONUS: off-CPU start time per thread, keyed by pid_tgid. */
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 16384);
+	__type(key, __u64);
+	__type(value, __u64);
+} offcpu_start SEC(".maps");
+
 static __always_inline bool is_target(__u64 pid_tgid)
 {
 	return (pid_tgid >> 32) == target_tgid;
+}
+
+/*
+ * Rebuilds the pid_tgid of the target's main thread, assuming it is
+ * single-threaded (true for our three workloads, so TID == TGID). Needed in
+ * on_sched_switch(): the incoming ("next") task isn't running yet, so we
+ * only get its raw TID from the tracepoint, not a pid_tgid we can look up
+ * with directly.
+ */
+static __always_inline __u64 target_pid_tgid(void)
+{
+	return (__u64)target_tgid << 32 | target_tgid;
 }
 
 static __always_inline struct syscall_stats *this_cpu_stats(void)
@@ -39,8 +59,15 @@ static __always_inline struct syscall_stats *this_cpu_stats(void)
 static __always_inline __u32 duration_bucket(__u64 ns)
 {
 	/* TODO 1: Map ns to a bucket: <10us, <100us, <1ms, <10ms, >=10ms. */
-	(void)ns;
-	return 0;
+	if (ns < 10 * NSEC_PER_USEC)
+		return 0;
+	if (ns < 100 * NSEC_PER_USEC)
+		return 1;
+	if (ns < NSEC_PER_MSEC)
+		return 2;
+	if (ns < 10 * NSEC_PER_MSEC)
+		return 3;
+	return 4;
 }
 
 SEC("tracepoint/raw_syscalls/sys_enter")
@@ -51,6 +78,19 @@ int on_sys_enter(void *ctx)
 	 * entry timestamp (bpf_ktime_get_ns()) in syscall_start, keyed by
 	 * pid_tgid. Increment start_failures if the update fails.
 	 */
+	__u64 pid_tgid = bpf_get_current_pid_tgid();
+	__u64 ts;
+	struct syscall_stats *s;
+
+	if (!is_target(pid_tgid))
+		return 0;
+
+	ts = bpf_ktime_get_ns();
+	if (bpf_map_update_elem(&syscall_start, &pid_tgid, &ts, BPF_ANY)) {
+		s = this_cpu_stats();
+		if (s)
+			s->start_failures++;
+	}
 	return 0;
 }
 
@@ -64,6 +104,75 @@ int on_sys_exit(struct trace_event_raw_sys_exit *ctx)
 	 *  - increment the matching duration_hist bucket
 	 *  - increment errors if ctx->ret < 0
 	 */
+	__u64 pid_tgid = bpf_get_current_pid_tgid();
+	struct syscall_stats *s;
+	__u64 *start;
+	__u64 ns;
+
+	if (!is_target(pid_tgid))
+		return 0;
+
+	s = this_cpu_stats();
+	if (!s)
+		return 0;
+
+	start = bpf_map_lookup_elem(&syscall_start, &pid_tgid);
+	if (!start) {
+		s->unmatched_exits++;
+		return 0;
+	}
+
+	/* Read the duration before deleting: the slot may be reused once gone. */
+	ns = bpf_ktime_get_ns() - *start;
+	bpf_map_delete_elem(&syscall_start, &pid_tgid);
+
+	s->duration_hist[duration_bucket(ns)]++;
+	if (ctx->ret < 0)
+		s->errors++;
+	return 0;
+}
+
+SEC("tracepoint/sched/sched_switch")
+int on_sched_switch(struct trace_event_raw_sched_switch *ctx)
+{
+	/*
+	 * BONUS (README #3 context switches, #6 off-CPU time). This runs in
+	 * the outgoing ("prev") task's own context, so
+	 * bpf_get_current_pid_tgid() is exactly prev's pid_tgid. The
+	 * incoming ("next") task isn't running yet, so we only have its raw
+	 * TID (ctx->next_pid). Our three workloads are single-threaded, so
+	 * TID == TGID and comparing it straight to target_tgid is correct;
+	 * a multi-threaded target would need a TID->TGID map to do this
+	 * properly.
+	 */
+	__u64 prev_pid_tgid = bpf_get_current_pid_tgid();
+	__u64 now = bpf_ktime_get_ns();
+	struct syscall_stats *s;
+
+	if (is_target(prev_pid_tgid)) {
+		s = this_cpu_stats();
+		if (s) {
+			s->context_switches++;
+			bpf_map_update_elem(&offcpu_start, &prev_pid_tgid, &now,
+						BPF_ANY);
+		}
+	}
+
+	if ((__u32)ctx->next_pid == target_tgid) {
+		__u64 next_pid_tgid = target_pid_tgid();
+		__u64 *start = bpf_map_lookup_elem(&offcpu_start, &next_pid_tgid);
+
+		if (start) {
+			__u64 dur = now - *start;
+
+			s = this_cpu_stats();
+			if (s) {
+				s->off_cpu_time_ns += dur;
+				s->off_cpu_hist[duration_bucket(dur)]++;
+			}
+			bpf_map_delete_elem(&offcpu_start, &next_pid_tgid);
+		}
+	}
 	return 0;
 }
 
@@ -71,5 +180,9 @@ SEC("tracepoint/sched/sched_process_exit")
 int on_thread_exit(void *ctx)
 {
 	/* TODO 4: Remove the exiting target thread's entry from syscall_start. */
+	__u64 pid_tgid = bpf_get_current_pid_tgid();
+
+	if (is_target(pid_tgid))
+		bpf_map_delete_elem(&syscall_start, &pid_tgid);
 	return 0;
 }

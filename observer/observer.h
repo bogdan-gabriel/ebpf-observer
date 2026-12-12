@@ -14,6 +14,12 @@ struct syscall_stats {
 	__u64 unmatched_exits;
 	/* Entry timestamps that could not be stored. */
 	__u64 start_failures;
+	/* BONUS (README #3): times a target thread was switched off a CPU. */
+	__u64 context_switches;
+	/* BONUS (README #6): cumulative off-CPU time, ns. */
+	__u64 off_cpu_time_ns;
+	/* BONUS (README #6): off-CPU spells, bucketed like duration_hist. */
+	__u64 off_cpu_hist[SYSCALL_HIST_BUCKETS];
 };
 
 #endif /* OBSERVER_H */
